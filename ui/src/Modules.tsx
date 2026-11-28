@@ -9,6 +9,7 @@ import ResourcePanel from './ResourcePanel';
 import UnifiedRegistry from './UnifiedRegistry';
 import {generationModel,modelLabel,type Program} from './CapabilityFields';
 import Chat,{MessageMarkdown} from './Chat';
+import {ChatSkills,type SkillSelection} from './ChatSkills';
 import Connections from './Connections';
 import ProjectWorkspace,{type ProjectLocation} from './Projects';
 import Sources from './Sources';
@@ -225,6 +226,8 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
  const {data:projects}=useData('projects',tick),{data:agents}=useData('agents',tick),{data:models}=useData('models?catalog=true',tick),{data:runs,error}=useData('runs',tick);
  const [id,setId]=useState(''),{data:detail,error:detailError}=useData(id?'runs/'+id:'runs',tick);
  const [err,setErr]=useState(''),[busy,setBusy]=useState(false),[research,setResearch]=useState(researchOnly),[calcs,setCalcs]=useState<number[]>([]);
+ const [taskAgent,setTaskAgent]=useState(''),[taskPrompt,setTaskPrompt]=useState('');
+ const [taskSkills,setTaskSkills]=useState<SkillSelection>({mode:'auto',selected:[]});
  const formRef=useRef<HTMLFormElement>(null);
  const detailsRef=useRef<HTMLDetailsElement>(null);
  const applied=useRef<RunSetup>(null);
@@ -249,8 +252,9 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
  function applySetup(value:RunSetup){
   const fields=formRef.current?.elements;
   if(!fields)return;
-  (fields.namedItem('agent_id') as HTMLSelectElement).value=value.agentId;
-  if(value.prompt)(fields.namedItem('prompt') as HTMLTextAreaElement).value=value.prompt;
+  if(taskAgent!==value.agentId)setTaskSkills({mode:'auto',selected:[]});
+  setTaskAgent(value.agentId);
+  if(value.prompt)setTaskPrompt(value.prompt);
   const project=fields.namedItem('project_id') as HTMLSelectElement;
   const model=fields.namedItem('model') as HTMLSelectElement;
   if(!project.value&&project.options.length===2)project.selectedIndex=1;
@@ -269,6 +273,8 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   e.preventDefault();
   const form=e.currentTarget,f=new FormData(form),field=(name:string)=>String(f.get(name)??'');
   const body={project_id:field('project_id'),agent_id:field('agent_id'),model:field('model'),prompt:field('prompt'),
+   skill_selection:{mode:taskSkills.mode,selected:taskSkills.mode==='manual'?taskSkills.selected.map(({collection_id,commit,path})=>({collection_id,commit,path})):[]},
+   ...(!research?{...(field('task_timeout')?{timeout_seconds:Number(field('task_timeout'))}:{}),max_output_tokens:Number(field('task_output')),context_tokens:Number(field('task_context'))}:{}),
    ...(research?{research:{success_criteria:field('criteria'),queries:field('queries').split(/\r?\n/).map(v=>v.trim()).filter(Boolean),
     ...(field('scheduled')?{scheduled_for:new Date(field('scheduled')).toISOString()}:{}),
     require_review:f.has('require_review'),timeout_seconds:Number(field('timeout')),max_output_tokens:Number(field('tokens')),
@@ -277,7 +283,8 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   try{
    const r=await api('runs','POST',body);
    setId(r.id);
-   (form.elements.namedItem('prompt') as HTMLTextAreaElement).value='';
+   setTaskPrompt('');
+   if(detailsRef.current)detailsRef.current.open=true;
    setErr('');refresh();
   }catch(e){setErr((e as Error).message);}
   finally{setBusy(false);}
@@ -291,7 +298,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
  return <section className="page">
   <PageHead title={researchOnly?'Workflows':'Tasks'} subtitle={researchOnly?'Project research with cited evidence, checkpoints, and review.':'Queue work and inspect the recorded result.'}>{!researchOnly&&<button onClick={()=>go('Setup')}>Guided setup</button>}</PageHead>
   <ErrorNote error={err||error||detailError}/>
-  <details ref={detailsRef} className="box" open={!id}><summary>{researchOnly?'New research run':'New task'}</summary>
+  <details ref={detailsRef} className="box" open><summary>{researchOnly?'New research run':'New task'}</summary>
    {!readonly&&Array.isArray(availableProjects)&&!availableProjects.length&&
     <TaskProject go={go} onCreated={project=>{setCreatedProject(project);setSelectProject(project.id);refresh();}}/>}
    <form ref={formRef} className="form research-form" onSubmit={submit}>
@@ -300,12 +307,18 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
     {!readonly&&Array.isArray(enabled)&&!enabled.length&&<div className="actions setup-task-note"><p>A task needs an enabled agent.</p><button type="button" onClick={()=>go('Setup')}>Set up an agent</button></div>}
     <div className="fields task-fields">
      <label>Project<select name="project_id" required defaultValue=""><option value="" disabled>Select project</option>{availableProjects?.map((p:Row)=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-     <label>Agent<select name="agent_id" required defaultValue=""><option value="" disabled>Select agent</option>{enabled?.map((p:Row)=><option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}</select></label>
+     <label>Agent<select name="agent_id" required value={taskAgent} onChange={event=>{setTaskAgent(event.target.value);setTaskSkills({mode:'auto',selected:[]});}}><option value="" disabled>Select agent</option>{enabled?.map((p:Row)=><option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}</select></label>
      <label>Model<select name="model" required defaultValue=""><option value="" disabled>Select model</option>{models?.models.filter((p:Row)=>generationModel(p as {name:string})).map((p:Row)=><option value={p.name} key={p.name}>{modelLabel(p as {name:string})}</option>)}</select></label>
     </div>
     {models&&(!models.available||!models.models?.length)&&<div className="actions setup-task-note"><p className="warn">{models.available?'No models are available.':'The model host is offline.'}</p><button type="button" onClick={()=>go('Models')}>Open Models</button></div>}
     {!researchOnly&&<label>Execution<select value={research?'research':'agent'} onChange={e=>setResearch(e.target.value==='research')}><option value="agent">Agent settings</option><option value="research">Durable research</option></select></label>}
-    <label>{research?'Research goal':'Task instructions'}<textarea name="prompt" rows={4} required maxLength={20000} placeholder="Describe the work and the expected result…"/></label>
+    <label>{research?'Research goal':'Task instructions'}<textarea name="prompt" rows={4} required maxLength={20000} value={taskPrompt} onChange={event=>setTaskPrompt(event.target.value)} placeholder="Describe the work and the expected result…"/></label>
+    {taskAgent&&<div className="actions"><ChatSkills agent={taskAgent} prompt={taskPrompt.slice(0,16000)} value={taskSkills} change={setTaskSkills} disabled={readonly||busy}/><small>Instruction selection is separate from native runtime tools. Exact versions are saved with each task.</small></div>}
+    {!research&&<details className="research-options"><summary>Task execution limits</summary><div className="fields">
+     <label>Deadline override (seconds)<input name="task_timeout" type="number" min={60} max={3600} placeholder="Workspace policy"/></label>
+     <label>Output tokens<input name="task_output" type="number" required min={128} max={4096} defaultValue={2048}/></label>
+     <label>Context tokens<input name="task_context" type="number" required min={1024} max={32768} defaultValue={8192}/></label>
+    </div></details>}
     {research&&<>
      <label>Success criteria<input name="criteria" maxLength={240} required placeholder="Which questions must the report answer?"/></label>
      <label>Search queries, one per line<textarea name="queries" rows={3} maxLength={1204} placeholder="Optional. Leave blank to let the model propose up to five queries."/></label>
@@ -328,7 +341,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
      </details>
      <label className="checkbox-label"><input type="checkbox" name="require_review" defaultChecked/>Review before saving the private report</label>
     </>}
-    <button className="primary" disabled={busy||readonly||!availableProjects?.length||!enabled?.length||!models?.available||!models?.models.some((m:Row)=>generationModel(m as {name:string}))}>{research?'Queue research':'Queue task'}</button>
+    <button className="primary" disabled={busy||readonly||(taskSkills.mode==='manual'&&!taskSkills.selected.length)||!availableProjects?.length||!enabled?.length||!models?.available||!models?.models.some((m:Row)=>generationModel(m as {name:string}))}>{research?'Queue research':'Queue task'}</button>
    </form>
   </details>
   {id&&detail?.id===id&&<section className="box result"><header><span>Task result · <Status value={detail.status}/></span>

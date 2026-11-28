@@ -165,3 +165,23 @@ def test_agent_only_repository_import_and_deduplication(signed, monkeypatch):
     row, = [item for item in signed.get('/api/v1/agents').json() if item['id']==created['id']]
     assert row['runtime_mode']=='analysis' and not row['enabled'] and row['tools']==[]
     assert row['imported_source']=={'path':params['path'],'commit':sha,'repository':'example/agents'}
+
+def test_task_manual_multi_skill_and_off_selection(signed,work,monkeypatch):
+    commit='a'*40
+    entries,_=skills.discover(bundle(),time.monotonic()+5)
+    monkeypatch.setattr(skills,'fetch_collection',lambda *_:(commit,entries[:3],[],[],[]))
+    coll=signed.post('/api/v1/skills/import',json={'repository':'example/skills'}).json()['id']
+    assert signed.put('/api/v1/skills/collections/'+coll+'/activate',json={'commit':commit}).status_code==200
+    assert signed.put('/api/v1/skills/agents/'+work['agent_id'],json={'collections':[coll]}).status_code==200
+    picks=[{'collection_id':coll,'commit':commit,'path':row['path']} for row in entries[:2]]
+    def submit(mode,selected,prompt='Review the code'):
+        return signed.post('/api/v1/runs',json={**work,'prompt':prompt,'skill_selection':{'mode':mode,'selected':selected}})
+    result=submit('manual',picks)
+    assert result.status_code==201,result.text
+    detail=signed.get('/api/v1/runs/'+result.json()['id']).json()
+    assert {x['path'] for x in detail['skill_versions']}=={x['path'] for x in picks}
+    assert submit('manual',[]).status_code==422
+    assert submit('manual',[{**picks[0],'commit':'b'*40}]).status_code==409
+    off=submit('off',[],'/skill skill-001')
+    assert off.status_code==201
+    assert signed.get('/api/v1/runs/'+off.json()['id']).json()['skill_versions']==[]

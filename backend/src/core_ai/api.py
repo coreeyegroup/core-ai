@@ -9,7 +9,7 @@ from fastapi import FastAPI, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
-from . import __version__, auth, db, models, access, runs as run_queue, research as research_workflow, agent_runtime, program_gateway, capability_policy, execution_policy
+from . import __version__, auth, db, models, access, runs as run_queue, research as research_workflow, agent_runtime, program_gateway, capability_policy, execution_policy, skills
 
 @asynccontextmanager
 async def lifespan(app):
@@ -232,6 +232,7 @@ def inference(body: Inference, user: User):
     return {'ok': True}
 
 class Run(BaseModel):
+    skill_selection: skills.ChatSelection | None = None
     research: research_workflow.Specification | None = None
     project_id: uuid.UUID
     agent_id: uuid.UUID
@@ -259,9 +260,10 @@ def submit_run(body: Run, user: User):
         agent = access.agent(conn,user,body.agent_id)
         if not agent['enabled']:
             raise HTTPException(422, 'Choose an existing project and enabled agent.')
+        snapshot = skills.snapshot(conn, agent['id'], body.prompt, body.skill_selection) if body.skill_selection is not None else None
         ident = run_queue.enqueue(conn, project_id=body.project_id, agent=agent, prompt=body.prompt,
                                   model=body.model, user_id=user['id'], timeout_seconds=body.timeout_seconds or execution_policy.get().task_seconds,
-                                  max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens,scheduled=bool(body.research and body.research.scheduled_for))
+                                  max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens,scheduled=bool(body.research and body.research.scheduled_for),skill_snapshot=snapshot)
         if body.research:
             if not body.prompt.strip() or '\x00' in body.prompt:
                 raise HTTPException(422,'Enter a nonempty research goal.')
