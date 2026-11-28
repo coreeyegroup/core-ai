@@ -9,14 +9,14 @@ const terminal=(r:Row)=>['SUCCEEDED','FAILED','CANCELLED'].includes(r.status);
 const priorityNames=['Low','Normal','High','Urgent'];
 const date=(v:string)=>v?new Date(v).toLocaleString():'—';
 const initial={q:'',status:'',project_id:'',agent_id:'',model:'',tag:'',priority:'',kind:'all',scope:'active',sort:'newest'};
-export default function TaskDirectory({tick,selected,onSelect,projects,agents,models,readonly,researchOnly,refresh}:{
- tick:number;selected:string;onSelect:(id:string)=>void;projects:Row[];agents:Row[];models:Row[];readonly:boolean;researchOnly:boolean;refresh:()=>void;
+export default function TaskDirectory({tick,selected,onSelect,projects,agents,models,readonly,researchOnly,refresh,scopedProjectId}:{
+ tick:number;selected:string;onSelect:(id:string)=>void;projects:Row[];agents:Row[];models:Row[];readonly:boolean;researchOnly:boolean;refresh:()=>void;scopedProjectId?:string;
 }){
  const [filters,setFilters]=useState({...initial,kind:researchOnly?'research':'all'});
  const [limit,setLimit]=useState(25),[offset,setOffset]=useState(0),[page,setPage]=useState<Page|null>(null);
  const [checked,setChecked]=useState<string[]>([]),[loading,setLoading]=useState(true),[error,setError]=useState(''),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
  const [reload,setReload]=useState(0);
- const query=new URLSearchParams({...Object.fromEntries(Object.entries(filters).filter(([,v])=>v!=='')),limit:String(limit),offset:String(offset)}).toString();
+ const query=new URLSearchParams({...Object.fromEntries(Object.entries(filters).filter(([,v])=>v!=='')),...(scopedProjectId?{project_id:scopedProjectId}:{}),limit:String(limit),offset:String(offset)}).toString();
  useEffect(()=>{
   let alive=true;setLoading(true);
   const timer=window.setTimeout(()=>{void api('task-manager?'+query).then(value=>{
@@ -61,7 +61,7 @@ export default function TaskDirectory({tick,selected,onSelect,projects,agents,mo
    <div className="task-filters">
     <label className="task-search"><span><Search size={14}/> Search</span><input type="search" value={filters.q} maxLength={200} onChange={e=>filter('q',e.target.value)} placeholder="Title, prompt, ID, project, agent, tag"/></label>
     <label>Status<select value={filters.status} onChange={e=>filter('status',e.target.value)}><option value="">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select></label>
-    <label>Project<select value={filters.project_id} onChange={e=>filter('project_id',e.target.value)}><option value="">All projects</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+    {!scopedProjectId&&<label>Project<select value={filters.project_id} onChange={e=>filter('project_id',e.target.value)}><option value="">All projects</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
     <label>Agent<select value={filters.agent_id} onChange={e=>filter('agent_id',e.target.value)}><option value="">All agents</option>{agents.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
     <label>Model<select value={filters.model} onChange={e=>filter('model',e.target.value)}><option value="">All models</option>{Array.from(new Set([...models.map(m=>m.name),...rows.map(r=>r.model),...(filters.model?[filters.model]:[])])).sort().map(m=><option key={m}>{m}</option>)}</select></label>
     {!researchOnly&&<label>Type<select value={filters.kind} onChange={e=>filter('kind',e.target.value)}><option value="all">All types</option><option value="agent">Agent task</option><option value="research">Research</option><option value="automation">Automation</option></select></label>}

@@ -7,12 +7,12 @@ type Project={id:string;name:string};
 type Agent={id:string;name:string;version:number;enabled:boolean};
 type Row={id:string;objective:string;run_status?:string;state?:string;planner_run?:string;mission_id?:string;digest?:string;plan?:{title:string;steps:{id:string;kind:string;depends_on?:string[];recipe?:string;agent_id?:string;model?:string;prompt?:string;values?:unknown[]}[]};capabilities?:unknown;error?:string};
 
-export default function MasterPlanPanel({projects,agents,models,programs,visible,onApproved}:{projects:Project[];agents:Agent[];models:Model[];programs:Program[];visible:boolean;onApproved:()=>Promise<void>}){
- const readonly=useSession().role==='VIEWER';
- const [project,setProject]=useState(''),[planner,setPlanner]=useState(''),[model,setModel]=useState(''),[objective,setObjective]=useState('');
+export default function MasterPlanPanel({projects,agents,models,programs,visible,onApproved,scopedProject}:{scopedProject?:{id:string;readOnly:boolean};projects:Project[];agents:Agent[];models:Model[];programs:Program[];visible:boolean;onApproved:()=>Promise<void>}){
+ const readonly=useSession().role==='VIEWER'||!!scopedProject?.readOnly;
+ const [project,setProject]=useState(scopedProject?.id||''),[planner,setPlanner]=useState(''),[model,setModel]=useState(''),[objective,setObjective]=useState('');
  const [agentIds,setAgentIds]=useState<string[]>([]),[programIds,setProgramIds]=useState<string[]>([]);
  const [rows,setRows]=useState<Row[]>([]),[id,setId]=useState(''),[detail,setDetail]=useState<Row|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[open,setOpen]=useState(false);
- async function list(){const r=await api('master-plans');if(Array.isArray(r))setRows(r);}
+ async function list(){const r=await api('master-plans'+(scopedProject?'?project_id='+encodeURIComponent(scopedProject.id):''));if(Array.isArray(r))setRows(r);}
  useEffect(()=>{if(open&&visible)void list().catch(e=>setError(e.message));},[open,visible]);
  useEffect(()=>{if(!open||!visible||!id)return;let live=true;const read=()=>api('master-plans/'+id).then(r=>{if(live&&r?.id===id)setDetail(r);}).catch(e=>{if(live)setError(e.message);});void read();const timer=setInterval(read,2500);return()=>{live=false;clearInterval(timer);};},[id,open,visible]);
  function toggle(ids:string[],value:string,checked:boolean){return checked?[...ids,value]:ids.filter(x=>x!==value);}
@@ -24,7 +24,7 @@ export default function MasterPlanPanel({projects,agents,models,programs,visible
   <p>Generate a dependency plan using only selected capabilities. The planning job has no execution tools. Review its proposed agents, parameters and dependencies before saving a mission.</p>
   {error&&<div role="alert" className="error">{error}</div>}
   <fieldset className="form" disabled={readonly||busy}>
-   <div className="fields"><label>Project<select value={project} onChange={e=>setProject(e.target.value)}><option value="">Select project</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label><label>Planner profile<select value={planner} onChange={e=>setPlanner(e.target.value)}><option value="">Select agent</option>{agents.map(a=><option key={a.id} value={a.id}>{a.name} · v{a.version}</option>)}</select></label><label>Model<select value={model} onChange={e=>setModel(e.target.value)}><option value="">Select generation model</option>{models.map(m=><option key={m.name} value={m.name}>{modelLabel(m)}</option>)}</select></label></div>
+   <div className="fields"><label>Project<select disabled={!!scopedProject} value={project} onChange={e=>setProject(e.target.value)}><option value="">Select project</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label><label>Planner profile<select value={planner} onChange={e=>setPlanner(e.target.value)}><option value="">Select agent</option>{agents.map(a=><option key={a.id} value={a.id}>{a.name} · v{a.version}</option>)}</select></label><label>Model<select value={model} onChange={e=>setModel(e.target.value)}><option value="">Select generation model</option>{models.map(m=><option key={m.name} value={m.name}>{modelLabel(m)}</option>)}</select></label></div>
    <label>Objective and acceptance criteria<textarea rows={4} maxLength={4000} value={objective} onChange={e=>setObjective(e.target.value)} placeholder="Include the actual input data, constraints and required deliverable."/></label>
    <details><summary>Allowed delegate agents ({agentIds.length})</summary>{agents.map(a=><label className="checkbox-label" key={a.id}><input type="checkbox" checked={agentIds.includes(a.id)} onChange={e=>setAgentIds(toggle(agentIds,a.id,e.target.checked))}/>{a.name} · v{a.version}</label>)}</details>
    <details><summary>Allowed qualified programs ({programIds.length})</summary>{programs.filter(p=>!p.extensions.length).map(p=><label className="checkbox-label" key={p.id}><input type="checkbox" checked={programIds.includes(p.id)} onChange={e=>setProgramIds(toggle(programIds,p.id,e.target.checked))}/>{p.id} · {p.mode}</label>)}</details>

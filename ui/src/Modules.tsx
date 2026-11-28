@@ -42,7 +42,7 @@ export function Module({view,tick,refresh,go,appearance,changeAppearance,visible
   case 'Chat':return <Chat onSetup={()=>go('Setup')} tick={tick} visible={visible} sendKey={appearance.sendKey} chatDefaults={appearance.chatDefaults}/>;
   case 'Setup':return <AgentSetup tick={tick} refresh={refresh} go={go} openSkills={skills=>launchSetup('Skills',{skills})} openTask={task=>launchSetup('Tasks',{task})} openChat={openSetupChat}/>;
   case 'Overview':return <Overview tick={tick} go={go}/>;
-  case 'Projects':return <ProjectWorkspace tick={tick} refresh={refresh} location={projectLocation} changeLocation={changeProjectLocation}/>;
+  case 'Projects':return <ProjectWorkspace tick={tick} refresh={refresh} location={projectLocation} changeLocation={changeProjectLocation} renderTasks={(project,agent)=> <Tasks key={project.id+':'+agent} tick={tick} refresh={refresh} go={go} scopedProject={project} initialAgent={agent}/>} renderMissions={project=><MissionPanel key={project.id} tick={tick} visible={visible} scopedProject={project}/>}/>;
   case 'Skills':return <Skills tick={tick} refreshWorkspace={refresh} go={go} setup={setupLaunch?.skills} openAgents={agent=>launchSetup('Agents',{agent})}/>;
   case 'Agents':return <Agents tick={tick} refresh={refresh} go={go} handoff={setupLaunch?.agent} openSkills={skills=>launchSetup('Skills',{skills})} openTask={task=>launchSetup('Tasks',{task})} openChat={openSetupChat}/>;
   case 'Tasks':return <Tasks tick={tick} refresh={refresh} go={go} setup={setupLaunch?.task}/>;
@@ -222,14 +222,15 @@ function Agents({tick,refresh,go,handoff,openSkills,openTask,openChat}:{
   </div>
  </section>;
 }
-function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:()=>void;go:(view:View)=>void;researchOnly?:boolean;setup?:RunSetup}){
- const readonly=useSession().role==='VIEWER';
+function Tasks({tick,refresh,go,researchOnly=false,setup,scopedProject,initialAgent=''}:{tick:number;refresh:()=>void;go:(view:View)=>void;researchOnly?:boolean;setup?:RunSetup;scopedProject?:{id:string;name:string;default_model?:string|null;readOnly:boolean};initialAgent?:string}){
+ const readonly=useSession().role==='VIEWER'||!!scopedProject?.readOnly;
+ const {data:roster}=useData(scopedProject?'projects/'+scopedProject.id+'/agents':undefined,tick);
  const {data:projects}=useData('projects',tick),{data:agents}=useData('agents',tick),{data:models}=useData('models?catalog=true',tick);
  const [id,setId]=useState(''),{data:detail,error:detailError}=useData(id?'runs/'+id:undefined,tick);
  const [editing,setEditing]=useState<{id:string;revision:number}|null>(null),[retryOf,setRetryOf]=useState('');
  const [prefill,setPrefill]=useState<Row|null>(null);
  const [err,setErr]=useState(''),[busy,setBusy]=useState(false),[research,setResearch]=useState(researchOnly),[calcs,setCalcs]=useState<number[]>([]);
- const [taskAgent,setTaskAgent]=useState(''),[taskPrompt,setTaskPrompt]=useState('');
+ const [taskAgent,setTaskAgent]=useState(initialAgent),[taskPrompt,setTaskPrompt]=useState('');
  const [taskSkills,setTaskSkills]=useState<SkillSelection>({mode:'auto',selected:[]});
  const formRef=useRef<HTMLFormElement>(null);
  const detailsRef=useRef<HTMLDetailsElement>(null);
@@ -252,6 +253,10 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   }
  },[selectProject,availableProjects]);
  const enabled=agents?.filter((agent:Row)=>agent.enabled);
+ const assignedIds=new Set(Array.isArray(roster)?roster.map((r:Row)=>r.id):[]);
+ const assigned=enabled?.filter((a:Row)=>assignedIds.has(a.id));
+ const others=enabled?.filter((a:Row)=>!assignedIds.has(a.id));
+ useEffect(()=>{if(!scopedProject||!formRef.current)return;const f=formRef.current.elements;const agent=f.namedItem('agent_id') as HTMLSelectElement;const model=f.namedItem('model') as HTMLSelectElement;if(initialAgent&&agent&&!agent.value&&Array.from(agent.options).some(o=>o.value===initialAgent)){agent.value=initialAgent;setTaskAgent(initialAgent);}if(scopedProject.default_model&&model&&!model.value&&Array.from(model.options).some(o=>o.value===scopedProject.default_model))model.value=scopedProject.default_model;},[scopedProject,initialAgent,agents,models]);
  function applySetup(value:RunSetup){
   const fields=formRef.current?.elements;
   if(!fields)return;
@@ -293,7 +298,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
  async function submit(e:FormEvent<HTMLFormElement>){
   e.preventDefault();
   const form=e.currentTarget,f=new FormData(form),field=(name:string)=>String(f.get(name)??'');
-  const body={project_id:field('project_id'),agent_id:field('agent_id'),model:field('model'),prompt:field('prompt'),
+  const body={project_id:scopedProject?.id||field('project_id'),agent_id:field('agent_id'),model:field('model'),prompt:field('prompt'),
    metadata:{title:field('task_title'),priority:Number(field('task_priority')||1),tags:field('task_tags').split(',').map(t=>t.trim()).filter(Boolean),notes:field('task_notes')},
    ...(editing?{revision:editing.revision}:retryOf?{retry_of:retryOf}:{}),
    skill_selection:{mode:taskSkills.mode,selected:taskSkills.mode==='manual'?taskSkills.selected.map(({collection_id,commit,path})=>({collection_id,commit,path})):[]},
@@ -320,11 +325,11 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   finally{setBusy(false);}
  }
  return <section className="page">
-  <PageHead title={researchOnly?'Workflows':'Tasks'} subtitle={researchOnly?'Project research with cited evidence, checkpoints, and review.':'Queue work and inspect the recorded result.'}>{!researchOnly&&<button onClick={()=>go('Setup')}>Guided setup</button>}<button type="button" className="primary" onClick={newTask}>New task</button></PageHead>
+  <PageHead title={scopedProject?'Project tasks':researchOnly?'Workflows':'Tasks'} subtitle={researchOnly?'Project research with cited evidence, checkpoints, and review.':'Queue work and inspect the recorded result.'}>{!researchOnly&&<button onClick={()=>go('Setup')}>Guided setup</button>}<button type="button" className="primary" onClick={newTask}>New task</button></PageHead>
   <ErrorNote error={err||detailError}/>
-  <TaskDirectory tick={tick} selected={id} onSelect={setId} projects={projects||[]} agents={agents||[]} models={models?.models||[]} readonly={readonly} researchOnly={researchOnly} refresh={refresh}/>
+  <TaskDirectory scopedProjectId={scopedProject?.id} tick={tick} selected={id} onSelect={setId} projects={projects||[]} agents={agents||[]} models={models?.models||[]} readonly={readonly} researchOnly={researchOnly} refresh={refresh}/>
   <details ref={detailsRef} className="box" open={!id}><summary>{editing?'Edit queued task':retryOf?'Configure new attempt':researchOnly?'New research run':'New task'}</summary>
-   {!readonly&&Array.isArray(availableProjects)&&!availableProjects.length&&
+   {!scopedProject&&!readonly&&Array.isArray(availableProjects)&&!availableProjects.length&&
     <TaskProject go={go} onCreated={project=>{setCreatedProject(project);setSelectProject(project.id);refresh();}}/>}
    <form ref={formRef} className="form research-form" onSubmit={submit}>
     {(editing||retryOf)&&<p className="panel-note">{editing?'Editing an unclaimed task.':'New attempt linked to original task.'} Review the current agent, model and skill selection before saving. The previous execution record is retained for new attempts. <button type="button" onClick={()=>{setEditing(null);setRetryOf('');}}>Use as new task instead</button></p>}
@@ -334,9 +339,9 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
     {setup&&!pendingSetup&&<p className="panel-note">Review the selected agent, choose a project and model, and describe the work before queuing.</p>}
     {!readonly&&Array.isArray(enabled)&&!enabled.length&&<div className="actions setup-task-note"><p>A task needs an enabled agent.</p><button type="button" onClick={()=>go('Setup')}>Set up an agent</button></div>}
     <div className="fields task-fields">
-     <label>Project<select name="project_id" required defaultValue=""><option value="" disabled>Select project</option>{availableProjects?.map((p:Row)=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-     <label>Agent<select name="agent_id" required defaultValue="" onChange={event=>{setTaskAgent(event.target.value);setTaskSkills({mode:'auto',selected:[]});}}><option value="" disabled>Select agent</option>{enabled?.map((p:Row)=><option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}</select></label>
-     <label>Model<select name="model" required defaultValue=""><option value="" disabled>Select model</option>{models?.models.filter((p:Row)=>generationModel(p as {name:string})).map((p:Row)=><option value={p.name} key={p.name}>{modelLabel(p as {name:string})}</option>)}</select></label>
+     <label>Project{scopedProject?<><input readOnly value={scopedProject.name}/><input type="hidden" name="project_id" value={scopedProject.id}/></>:<select name="project_id" required defaultValue=""><option value="" disabled>Select project</option>{availableProjects?.map((p:Row)=><option key={p.id} value={p.id}>{p.name}</option>)}</select>}</label>
+     <label>Agent<select name="agent_id" required defaultValue={initialAgent} onChange={event=>{setTaskAgent(event.target.value);setTaskSkills({mode:'auto',selected:[]});}}><option value="" disabled>Select agent</option>{scopedProject?<><optgroup label="Project agents">{assigned?.map((p:Row)=><option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}</optgroup><optgroup label="Other accessible agents">{others?.map((p:Row)=><option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}</optgroup></>:enabled?.map((p:Row)=><option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}</select></label>
+     <label>Model<select name="model" required defaultValue={scopedProject?.default_model||''}><option value="" disabled>Select model</option>{models?.models.filter((p:Row)=>generationModel(p as {name:string})).map((p:Row)=><option value={p.name} key={p.name}>{modelLabel(p as {name:string})}</option>)}</select></label>
     </div>
     {models&&(!models.available||!models.models?.length)&&<div className="actions setup-task-note"><p className="warn">{models.available?'No models are available.':'The model host is offline.'}</p><button type="button" onClick={()=>go('Models')}>Open Models</button></div>}
     {!researchOnly&&<label>Execution<select disabled={!!editing} value={research?'research':'agent'} onChange={e=>setResearch(e.target.value==='research')}><option value="agent">Agent settings</option><option value="research">Durable research</option></select></label>}

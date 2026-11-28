@@ -16,10 +16,10 @@ const example=()=>[
  {...blank('research'),name:'Evidence researcher',instructions:'Use supplied and authorized project evidence. Identify gaps, sources and uncertainty. Do not invent data.',prompt:'Collect and summarize evidence for the mission objective.'},
  {...blank('review'),name:'Independent reviewer',instructions:'Check accuracy, assumptions and missing evidence. Separate verified findings from hypotheses.',prompt:'Review the earlier research output against the objective and report any gaps.',depends_on:['research']}
 ];
-export default function AgentTeamBuilder({projects,models,programs,visible,onSaved}:{projects:{id:string;name:string}[];models:Model[];programs:Program[];visible:boolean;onSaved:()=>Promise<void>}){
- const readonly=useSession().role==='VIEWER';
+export default function AgentTeamBuilder({projects,models,programs,visible,onSaved,scopedProject}:{scopedProject?:{id:string;readOnly:boolean};projects:{id:string;name:string}[];models:Model[];programs:Program[];visible:boolean;onSaved:()=>Promise<void>}){
+ const readonly=useSession().role==='VIEWER'||!!scopedProject?.readOnly;
  const [open,setOpen]=useState(false),[collections,setCollections]=useState<Collection[]>([]),[skills,setSkills]=useState<Skill[]>([]),[query,setQuery]=useState('');
- const [project,setProject]=useState(''),[title,setTitle]=useState(''),[objective,setObjective]=useState(''),[members,setMembers]=useState<Member[]>([blank('step-1')]);
+ const [project,setProject]=useState(scopedProject?.id||''),[title,setTitle]=useState(''),[objective,setObjective]=useState(''),[members,setMembers]=useState<Member[]>([blank('step-1')]);
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[saved,setSaved]=useState<{mission_id:string;agents:{id:string;name:string}[]}|null>(null);
  const attempt=useRef<{fingerprint:string;id:string}|null>(null);
  useEffect(()=>{if(!open||!visible)return;let live=true;Promise.all([api('skills'),api('skills/chat/preview','POST',{prompt:''})]).then(([c,s])=>{if(live){if(!Array.isArray(c)||!Array.isArray(s?.available))throw new Error('Skill catalog unavailable');setCollections(c.filter(x=>x.active_commit));setSkills(s.available);}}).catch(e=>{if(live)setError(e.message);});return()=>{live=false;};},[open,visible]);
@@ -37,7 +37,7 @@ export default function AgentTeamBuilder({projects,models,programs,visible,onSav
   {error&&<p className="error" role="alert">{error}</p>}
   <form className="form" onSubmit={save}>
    <fieldset disabled={readonly||busy} className="form">
-    <div className="fields"><label>Project<select required value={project} onChange={e=>{setProject(e.target.value);setSaved(null);}}><option value="">Select project</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label><label>Mission title<input required maxLength={120} value={title} onChange={e=>{setTitle(e.target.value);setSaved(null);}}/></label></div>
+    <div className="fields"><label>Project<select disabled={!!scopedProject} required value={project} onChange={e=>{setProject(e.target.value);setSaved(null);}}><option value="">Select project</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label><label>Mission title<input required maxLength={120} value={title} onChange={e=>{setTitle(e.target.value);setSaved(null);}}/></label></div>
     <label>Objective and acceptance criteria<textarea required maxLength={4000} rows={3} value={objective} onChange={e=>{setObjective(e.target.value);setSaved(null);}}/></label>
     <button type="button" onClick={loadExample}>Use research and reviewer example</button>
     {members.map((m,i)=>{

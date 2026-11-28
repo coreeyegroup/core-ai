@@ -1,0 +1,2 @@
+import type {ScopedProject} from './Projects';
+export default function ProjectTrading({project}:{project:ScopedProject;tick:number;refresh:()=>void}){return <section className="box settings-content"><header>COREI trading integration</header><p>Project: {project.name}. The direct trading gateway adapter is not yet configured. Use the existing Connections workspace for approved market snapshots.</p></section>}

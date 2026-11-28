@@ -147,6 +147,8 @@ def create_project(body: Project, user: User):
     return {'id': ident}
 
 class Agent(BaseModel):
+    project_id: uuid.UUID | None = None
+    project_role: str = Field(default='',max_length=160)
     name: str = Field(min_length=1, max_length=120)
     instructions: str = Field(min_length=1, max_length=16000)
     enabled: bool = True
@@ -167,9 +169,14 @@ def create_agent(body: Agent, user: User):
     from psycopg.types.json import Jsonb
     if any(t not in agent_runtime.SCHEMAS for t in body.tools):raise HTTPException(422,'Unsupported agent tool.')
     scope=capability_policy.validate_scope(body.program_scope) or []
-    db.query('INSERT INTO agents(id,name,instructions,enabled,owner_id,runtime_mode,tools,program_scope) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
+    with db.connect() as conn:
+        if body.project_id:access.project(conn,user,body.project_id,True)
+        conn.execute('INSERT INTO agents(id,name,instructions,enabled,owner_id,runtime_mode,tools,program_scope) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
              (ident, body.name, body.instructions, body.enabled,user['id'],body.runtime_mode,Jsonb(body.tools),Jsonb(scope)))
-    db.event('agent.created', user['id'], {'id': str(ident)})
+        if body.project_id:
+            conn.execute('INSERT INTO project_agents(project_id,agent_id,project_role,assigned_by) VALUES (%s,%s,%s,%s)',(body.project_id,ident,body.project_role.strip(),user['id']))
+            db.event('project.agent_assigned',user['id'],{'project_id':str(body.project_id),'agent_id':str(ident)},conn=conn)
+        db.event('agent.created', user['id'], {'id': str(ident)},conn=conn)
     return {'id': ident}
 
 @app.put('/api/v1/agents/{ident}')

@@ -6,6 +6,8 @@ import {ChatPopover,ConversationDialog,isTextModel} from './ChatPopover';
 import Sources from './Sources';
 import {ArtifactLibrary,FilesPanel,useResource} from './Workspace';
 import {useSession} from './Session';
+import ProjectAgents from './ProjectAgents';
+import ProjectTrading from './ProjectTrading';
 
 export type ProjectLocation={id:string;creating:boolean};
 export const projectDirectory:ProjectLocation={id:'',creating:false};
@@ -15,10 +17,12 @@ type Project={
  default_mode:string|null;archived_at:string|null;deleted_at?:string|null;owner_id?:string;member_role?:string;
 };
 type Chat={id:string;title:string;project_id:string|null;pinned:boolean;archived:boolean;updated_at:string};
-const sections=['Chats','Sources','Instructions','Artifacts','Members','Settings'] as const;
+const sections=['Overview','Agents','Tasks','Workflows','Connections','Trading','Chats','Sources','Instructions','Artifacts','Members','Settings'] as const;
+export type ScopedProject={id:string;name:string;default_model?:string|null;readOnly:boolean};
+type RenderPanels={renderTasks:(project:ScopedProject,agent:string)=>React.ReactNode;renderMissions:(project:ScopedProject)=>React.ReactNode};
 const displayDate=(value:string)=>new Date(value).toLocaleString();
 
-export default function Projects({tick,refresh,location,changeLocation}:{tick:number;refresh:()=>void;location:ProjectLocation;changeLocation:(location:ProjectLocation)=>void}){
+export default function Projects({tick,refresh,location,changeLocation,renderTasks,renderMissions}:{tick:number;refresh:()=>void;location:ProjectLocation;changeLocation:(location:ProjectLocation)=>void}&RenderPanels){
  const {data,error}=useResource('projects',tick);
  const {id,creating}=location;
  const [archives,setArchives]=useState(false);
@@ -60,7 +64,7 @@ export default function Projects({tick,refresh,location,changeLocation}:{tick:nu
 
  if(current&&!creating)return <section className="page project-page">
   <div className="project-content">
-   <ProjectHome key={current.id} project={current} tick={tick} refresh={refresh}
+   <ProjectHome key={current.id} project={current} tick={tick} refresh={refresh} renderTasks={renderTasks} renderMissions={renderMissions}
     onDeleted={()=>{returnFocus.current=true;setNotice('Project moved to Deleted projects.');setTrash(true);changeLocation(projectDirectory);refresh();}}
     back={()=>{returnFocus.current=true;setArchives(!!current.archived_at);changeLocation(projectDirectory);}}/>
   </div>
@@ -108,15 +112,18 @@ export default function Projects({tick,refresh,location,changeLocation}:{tick:nu
  </section>;
 }
 
-function ProjectHome({project,tick,refresh,back,onDeleted}:{project:Project;tick:number;refresh:()=>void;back:()=>void;onDeleted:()=>void}){
+function ProjectHome({project,tick,refresh,back,onDeleted,renderTasks,renderMissions}:{project:Project;tick:number;refresh:()=>void;back:()=>void;onDeleted:()=>void}&RenderPanels){
  const [deleteOpen,setDeleteOpen]=useState(false);
- const [active,setActive]=useState<typeof sections[number]>('Chats');
+ const [active,setActive]=useState<typeof sections[number]>('Overview');
+ const [taskAgent,setTaskAgent]=useState('');
+ const {data:roster}=useResource('projects/'+project.id+'/agents',tick);
  const [fileMode,setFileMode]=useState<'Text sources'|'Files'>('Files');
  const heading=useRef<HTMLHeadingElement>(null);
  useEffect(()=>{heading.current?.focus();},[]);
  const user=useSession();
  const readOnly=user.role==='VIEWER'||(user.role!=='ADMIN'&&project.member_role==='VIEWER')||!!project.archived_at;
- const canChat=user.role!=='VIEWER'&&!project.archived_at;
+ const canChat=!readOnly;
+ const scoped={id:project.id,name:project.name,default_model:project.default_model,readOnly};
  const manage=user.role==='ADMIN'||(user.role!=='VIEWER'&&project.owner_id===user.id);
  const start=()=>window.dispatchEvent(new CustomEvent('core-ai-project-chat',{detail:{
   projectId:project.id,model:project.default_model,mode:project.default_mode,
@@ -144,6 +151,12 @@ function ProjectHome({project,tick,refresh,back,onDeleted}:{project:Project;tick
   <nav className="project-sections" aria-label="Project sections">
    {sections.map(tab=><button key={tab} aria-current={tab===active?'page':undefined} onClick={()=>setActive(tab)}>{tab}</button>)}
   </nav>
+  {active==='Overview'&&<section className="box settings-content project-flow"><header>Project workflow</header><p>{project.description||'Define the objective and organize its reusable agents, work and evidence.'}</p><div className="project-flow-grid">{([{tab:'Instructions',title:'1 · Objective',description:project.instructions?'Project instructions configured':'Set the objective and defaults'},{tab:'Agents',title:'2 · Agents & skills',description:(Array.isArray(roster)?roster.length:0)+' accessible assigned agents'},{tab:'Connections',title:'3 · Connections',description:'Project automation and data sources'},{tab:'Trading',title:'Optional · COREI integration',description:'Collect snapshots, analyze and review signals'},{tab:'Tasks',title:'4 · Tasks',description:'Create and inspect project executions'},{tab:'Workflows',title:'5 · Missions',description:'Coordinate agents and dependencies'},{tab:'Sources',title:'6 · Knowledge',description:'Manage source evidence'},{tab:'Artifacts',title:'7 · Results',description:'Inspect and retain deliverables'}] as const).map(x=><button type="button" className="project-card" key={x.tab} onClick={()=>setActive(x.tab)}><span><b>{x.title}</b><small>{x.description}</small></span><ArrowRight size={15}/></button>)}</div></section>}
+  {active==='Agents'&&<ProjectAgents project={scoped} tick={tick} refresh={refresh} run={id=>{setTaskAgent(id);setActive('Tasks');}} chat={id=>window.dispatchEvent(new CustomEvent('core-ai-project-chat',{detail:{projectId:project.id,agentId:id,model:project.default_model,mode:project.default_mode}}))}/>}
+  {active==='Tasks'&&renderTasks(scoped,taskAgent)}
+  {active==='Workflows'&&renderMissions(scoped)}
+  {active==='Connections'&&<>{user.role==='ADMIN'?<ProjectConnections id={project.id} tick={tick}/>:<p className="panel-note">Connection credentials are managed by administrators.</p>}<section className="box settings-content"><header>Project data sources</header><p>Use the Trading tab for COREI snapshots and reviewed signal handoff. Other provider snapshots can be saved to this project using the existing external connection workspace.</p><button onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-goto',{detail:{view:'Integrations'}}))}>Manage global connections</button></section></>}
+  {active==='Trading'&&<ProjectTrading project={scoped} tick={tick} refresh={refresh}/>}
   {active==='Chats'&&<ProjectChats project={project} tick={tick} refresh={refresh} start={start} canChat={canChat}/>}
   {active==='Sources'&&<>
    <div className="toolbar-line">{(['Text sources','Files'] as const).map(mode=><button key={mode} aria-pressed={mode===fileMode} onClick={()=>setFileMode(mode)}>{mode}</button>)}</div>
@@ -158,7 +171,7 @@ function ProjectHome({project,tick,refresh,back,onDeleted}:{project:Project;tick
    <section className="box">
     <header>Project tools</header>
     <div className="settings-content"><div className="actions">
-     {['Agents','Tasks','Integrations'].map(view=><button key={view} onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-goto',{detail:{view}}))}>{view==='Integrations'?'Connections':view}</button>)}
+     {(['Agents','Tasks','Connections','Workflows'] as const).map(view=><button key={view} onClick={()=>setActive(view)}>{view}</button>)}
     </div></div>
    </section>
    {user.role==='ADMIN'&&<ProjectConnections id={project.id} tick={tick}/>}
