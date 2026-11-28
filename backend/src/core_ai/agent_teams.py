@@ -91,6 +91,7 @@ def create(body:Team,user=Depends(auth.session)):
             ident=uuid.uuid4()
             conn.execute("INSERT INTO agents(id,name,instructions,enabled,owner_id,runtime_mode,tools,program_scope) VALUES (%s,%s,%s,true,%s,%s,%s,%s)",
                 (ident,member.name.strip(),member.instructions,user["id"],"tools" if member.tools else "analysis",Jsonb(member.tools),Jsonb(member.program_scope)))
+            conn.execute("INSERT INTO project_agents(project_id,agent_id,project_role,assigned_by) VALUES (%s,%s,%s,%s)",(body.project_id,ident,member.id,user["id"]))
             for collection in member.collections:
                 conn.execute("INSERT INTO agent_skill_collections(agent_id,collection_id) VALUES (%s,%s)",(ident,collection.id))
             # Check the requested effective skill selection before saving any records.

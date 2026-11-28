@@ -297,7 +297,7 @@ def configure_task(ident:uuid.UUID,body:Run,user:User):
         context,versions=skills.snapshot(conn,agent['id'],body.prompt,body.skill_selection)
         conn.execute("""UPDATE runs SET agent_id=%s,agent_version=%s,instructions=%s,prompt=%s,model=%s,
             runtime_mode=%s,tools=%s,program_scope=%s,skill_context=%s,skill_versions=%s,timeout_seconds=%s,
-            max_output_tokens=%s,context_tokens=%s,task_revision=task_revision+1 WHERE id=%s""",
+            max_output_tokens=%s,context_tokens=%s,project_instructions=(SELECT instructions FROM projects WHERE id=runs.project_id),task_revision=task_revision+1 WHERE id=%s""",
             (agent['id'],agent['version'],agent['instructions'],body.prompt,body.model,agent['runtime_mode'],
             db.Jsonb(agent['tools']),db.Jsonb(agent['program_scope']),context,db.Jsonb(versions),body.timeout_seconds or execution_policy.get(conn).task_seconds,
             body.max_output_tokens,body.context_tokens,ident))

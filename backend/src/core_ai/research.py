@@ -177,7 +177,7 @@ def structured(run, stopping, schema, instructions, payload, spec):
     with httpx.Client(timeout=min(30, float(seconds)), trust_env=False, follow_redirects=False) as client:
         with client.stream('POST', config['endpoint']+'/api/chat', json={
             'model': run['model'], 'stream': False, 'format': schema.model_json_schema(),
-            'messages': [{'role': 'system', 'content': instructions + '\nAgent guidance: ' + run['instructions'][:2000] + run.get('skill_context', '')},
+            'messages': [{'role': 'system', 'content': instructions + '\nAgent guidance: ' + run['instructions'][:2000] + '\nProject instructions:\n' + (run.get('project_instructions') or '')[:2000] + run.get('skill_context', '')},
                          {'role': 'user', 'content': content}],
             'options': {'temperature': 0, 'num_ctx': run['context_tokens'],
                         'num_predict': spec.max_output_tokens},
@@ -413,7 +413,7 @@ def retry(conn, ident, user):
              'runtime_mode': source['runtime_mode'], 'tools': source['tools']}
     new_id = runs.enqueue(conn, project_id=source['project_id'], agent=agent, prompt=source['prompt'],
                           model=source['model'], user_id=user['id'], retry_of=ident,
-                          skill_snapshot=(source.get('skill_context', ''), source.get('skill_versions', [])))
+                          skill_snapshot=(source.get('skill_context', ''), source.get('skill_versions', [])),project_instructions=source.get('project_instructions'))
     spec = Specification.model_validate({**source['specification'], 'scheduled_for': None})
     create(conn, new_id, spec)
     return {'id': new_id}

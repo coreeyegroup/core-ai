@@ -9,7 +9,7 @@ from . import db, skills, execution_policy
 
 
 def enqueue(conn, *, project_id, agent, prompt, model, user_id, connection_id=None, request_id=None,
-            timeout_seconds=300, max_output_tokens=2048, context_tokens=8192, retry_of=None, skill_snapshot=None, operation='generation', scheduled=False):
+            timeout_seconds=300, max_output_tokens=2048, context_tokens=8192, retry_of=None, skill_snapshot=None, operation='generation', scheduled=False, project_instructions=None):
     if scheduled:
         conn.execute('SELECT pg_advisory_xact_lock(187875435)')
     else:
@@ -19,14 +19,17 @@ def enqueue(conn, *, project_id, agent, prompt, model, user_id, connection_id=No
         skills.snapshot(conn, agent.get('id'), prompt)
         if operation == 'generation' and connection_id is None else ('', [])
     )
+    if project_instructions is None and project_id is not None:
+        project=conn.execute('SELECT instructions FROM projects WHERE id=%s',(project_id,)).fetchone()
+        project_instructions=project['instructions'] if project else ''
     ident = uuid.uuid4()
     conn.execute("""
         INSERT INTO runs(id,project_id,agent_id,agent_version,instructions,prompt,model,status,
-                         requested_by,runtime_mode,tools,connection_id,request_id,timeout_seconds,max_output_tokens,context_tokens,retry_of,operation,skill_context,skill_versions,program_scope)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                         requested_by,runtime_mode,tools,connection_id,request_id,timeout_seconds,max_output_tokens,context_tokens,retry_of,operation,skill_context,skill_versions,program_scope,project_instructions)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
     """, (ident, project_id, agent.get('id'), agent.get('version'), agent.get('instructions', ''), prompt, model,
           'SCHEDULED' if scheduled else 'QUEUED', user_id, agent.get('runtime_mode', 'analysis'), Jsonb(agent.get('tools', [])), connection_id, request_id,
-          timeout_seconds, max_output_tokens, context_tokens, retry_of, operation, context, Jsonb(versions),Jsonb(agent.get('program_scope',[]))))
+          timeout_seconds, max_output_tokens, context_tokens, retry_of, operation, context, Jsonb(versions),Jsonb(agent.get('program_scope',[])),project_instructions))
     detail = {'agent_version': agent.get('version')}
     if connection_id is not None:
         detail['connection_id'] = str(connection_id)

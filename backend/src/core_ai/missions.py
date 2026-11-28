@@ -111,8 +111,11 @@ def user_projects(conn,user):
     return [p["id"] for p in access.allowed_projects(user)]
 
 @router.get("")
-def listing(user=Depends(auth.session)):
+def listing(project_id:uuid.UUID|None=None,user=Depends(auth.session)):
     ids=[p["id"] for p in access.allowed_projects(user)]
+    if project_id is not None:
+        if project_id not in ids:raise HTTPException(404,'Project not found.')
+        ids=[project_id]
     return {"templates":db.query("SELECT * FROM mission_templates WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY updated_at DESC LIMIT 100",(user["id"],ids)),
         "runs":db.query("SELECT id,template_id,project_id,title,version,status,cursor,parallelism,created_at,finished_at,error FROM mission_runs WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY created_at DESC LIMIT 100",(user["id"],ids))}
 

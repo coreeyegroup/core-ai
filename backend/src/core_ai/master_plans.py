@@ -78,8 +78,11 @@ def view(row):
     return payload
 
 @router.get("")
-def listing(user=Depends(auth.session)):
+def listing(project_id:uuid.UUID|None=None,user=Depends(auth.session)):
     ids=[p["id"] for p in access.allowed_projects(user)]
+    if project_id is not None:
+        if project_id not in ids:raise HTTPException(404,'Project not found.')
+        ids=[project_id]
     return db.query("""SELECT p.id,p.project_id,p.objective,p.model,p.planner_run,p.mission_id,p.created_at,r.status AS run_status
         FROM master_plans p JOIN runs r ON r.id=p.planner_run WHERE p.owner_id=%s AND p.project_id=ANY(%s::uuid[])
         ORDER BY p.created_at DESC LIMIT 100""",(user["id"],ids))

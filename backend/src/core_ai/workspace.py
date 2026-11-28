@@ -104,6 +104,38 @@ def set_project_deleted(ident, user, confirmed_name):
     return {'ok':True}
 
 
+class ProjectAgent(BaseModel):
+    role:str=Field(default='',max_length=160)
+
+@router.get('/projects/{ident}/agents')
+def project_agents(ident:uuid.UUID,user=Depends(auth.session)):
+    with db.connect() as conn:
+        access.project(conn,user,ident)
+        return conn.execute("""SELECT a.id,a.name,a.version,a.enabled,a.runtime_mode,a.tools,a.program_scope,
+            pa.project_role,pa.assigned_at FROM project_agents pa JOIN agents a ON a.id=pa.agent_id
+            WHERE pa.project_id=%s AND a.deleted_at IS NULL AND (a.owner_id=%s OR %s='ADMIN')
+            ORDER BY a.name,a.id""",(ident,user['id'],user['role'])).fetchall()
+
+@router.put('/projects/{ident}/agents/{agent_id}')
+def assign_project_agent(ident:uuid.UUID,agent_id:uuid.UUID,body:ProjectAgent,user=Depends(auth.session)):
+    with db.connect() as conn:
+        access.project(conn,user,ident,True)
+        agent=access.agent(conn,user,agent_id)
+        if agent['deleted_at']:raise HTTPException(404,'Agent not found.')
+        conn.execute("INSERT INTO project_agents(project_id,agent_id,project_role,assigned_by) VALUES (%s,%s,%s,%s) ON CONFLICT(project_id,agent_id) DO UPDATE SET project_role=excluded.project_role",
+            (ident,agent_id,body.role.strip(),user['id']))
+        db.event('project.agent_assigned',user['id'],{'project_id':str(ident),'agent_id':str(agent_id),'role':body.role.strip()},conn=conn)
+    return {'ok':True}
+
+@router.delete('/projects/{ident}/agents/{agent_id}')
+def unassign_project_agent(ident:uuid.UUID,agent_id:uuid.UUID,user=Depends(auth.session)):
+    with db.connect() as conn:
+        access.project(conn,user,ident,True)
+        access.agent(conn,user,agent_id)
+        conn.execute('DELETE FROM project_agents WHERE project_id=%s AND agent_id=%s',(ident,agent_id))
+        db.event('project.agent_unassigned',user['id'],{'project_id':str(ident),'agent_id':str(agent_id)},conn=conn)
+    return {'ok':True}
+
 @router.get('/projects/{ident}/connections')
 def project_connections(ident: uuid.UUID, user=Depends(auth.session)):
     access.admin(user)
