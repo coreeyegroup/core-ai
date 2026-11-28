@@ -18,6 +18,7 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   };
   responses['skills/agents/agent']=[];
   responses['projects/first-research-project/connections']=[];
+  responses['projects/first-research-project/agents']=[];
   const chatSkill={name:'systematic-debugging',description:'Review evidence',repository:'example/skills',collection_id:'collection',commit:catalogCommit,path:'systematic-debugging/SKILL.md'};
   responses['skills/chat/preview']={available:[chatSkill,
    {...chatSkill,collection_id:'duplicate-ref',git_ref:'HEAD'},
@@ -32,9 +33,15 @@ test('custom workbench navigates, splits and opens every implemented module',asy
    excluded:[],changes:{added:['macro-event-analysis/SKILL.md'],removed:[],changed:[]}
   };
  let conversationCount=0,agentCount=0;const writes=[],connectionWrites=[],researchWrites=[],assignmentWrites=[];const fetchOld=global.fetch;global.fetch=async(path,options={})=>{fetched.push(path);const key=path.replace('/api/v1/','');let result=responses[key==='models?catalog=true'?'models':key]??{};
+  if(key==='projects/first-research-project/agents/agent'&&options.method==='PUT'){
+   const body=JSON.parse(options.body);
+   assert.equal(body.role,'Technical analysis');
+   responses['projects/first-research-project/agents']=[{...responses.agents.find(a=>a.id==='agent'),project_role:body.role}];result={ok:true};
+  }
   if(key.startsWith('task-manager?')){
    const q=new URLSearchParams(key.slice(key.indexOf('?')+1)),scope=q.get('scope'),offset=Number(q.get('offset')),limit=Number(q.get('limit'));
    const matches=responses.runs.filter(r=>scope==='trash'?!!r.task_deleted_at:scope==='archive'?!!r.task_archived_at&&!r.task_deleted_at:!r.task_archived_at&&!r.task_deleted_at)
+    .filter(r=>!q.get('project_id')||r.project_id===q.get('project_id'))
     .filter(r=>!q.get('q')||(r.task_title||r.prompt||'').toLowerCase().includes(q.get('q').toLowerCase()))
     .filter(r=>!q.get('status')||r.status===q.get('status'))
     .filter(r=>q.get('kind')!=='research'||!!r.research);
@@ -560,6 +567,18 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   await navigate('Projects');
   const directory=()=>document.querySelector('.view:not([hidden]) .project-page');
   await act(async()=>{button(document.querySelector('.explorer-projects'),'First Research Project').click();await wait();});
+  await act(async()=>{button(directory(),'Agents').click();await wait();});
+  const assign=directory().querySelector('.project-agent-grid').previousElementSibling;
+  assert.ok(assign.matches('form'));
+  await act(async()=>{change(assign.querySelector('select'),'agent');input(assign.querySelector('input'),'Technical analysis');});
+  await act(async()=>{assign.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true}));await wait();});
+  assert.match(directory().textContent,/Technical analysis/);
+  await act(async()=>{button(directory(),'Create project task').click();await wait();});
+  assert.equal(directory().querySelector('input[name=project_id]').value,'first-research-project');
+  assert.equal(directory().querySelector('select[name=agent_id]').value,'agent');
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,220));});
+  assert.ok(fetched.some(path=>path.includes('task-manager?')&&new URLSearchParams(path.split('?')[1]).get('project_id')==='first-research-project'));
+  assert.equal(new URL(window.location.href).searchParams.get('view'),'Projects');
   await act(async()=>{button(directory(),'Settings').click();await wait();});
   await act(async()=>{button(directory(),'Delete project').click();});
   const deletion=document.querySelector('dialog');

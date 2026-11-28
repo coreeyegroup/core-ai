@@ -353,6 +353,8 @@ def submit(project_id:uuid.UUID,ident:uuid.UUID,body:Submit,user=Depends(auth.se
         if row['finished_at']:
             remaining=min(remaining,math.floor((candidate['valid_minutes']*60-(now()-row['finished_at']).total_seconds())/60))
         if remaining<1:raise HTTPException(409,'Candidate validity elapsed. Generate a fresh analysis.')
+        if row['submission'] and row['submission']['valid_minutes']>remaining:
+            raise HTTPException(409,'Prepared signal validity has elapsed. Reconcile the request in COREI before starting a fresh analysis.')
         payload=row['submission'] or {**candidate,'valid_minutes':min(candidate['valid_minutes'],remaining),'request_id':'core-ai-'+str(ident),
             'instrument':row['instrument'],'account_id':str(body.account_id),'confidence_kind':'SUBJECTIVE' if candidate['strength'] is not None else 'NONE',
             'provenance':{'application':'CORE-AI','agent':str(row['agent_id']),'agent_version':row['agent_version'],'model':row['model'],
