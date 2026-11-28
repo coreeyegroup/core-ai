@@ -84,14 +84,28 @@ def container_command(p,image,name):
 
 class Stdio:
     """Bounded synchronous newline-framed MCP probe; no arbitrary subprocess input."""
-    def __init__(self,proc,timeout):
-        self.proc=proc;self.deadline=time.monotonic()+timeout;self.buffer=bytearray();self.seq=0
+    def __init__(self,proc,timeout,stop=None):
+        self.proc=proc;self.deadline=time.monotonic()+timeout;self.buffer=bytearray();self.seq=0;self.stop=stop
+        os.set_blocking(proc.stdin.fileno(),False)
+    def remaining(self):
+        if self.stop is not None and self.stop.is_set():raise ValueError("MCP execution cancelled")
+        remaining=self.deadline-time.monotonic()
+        if remaining<=0:raise TimeoutError("MCP response deadline")
+        return remaining
     def send(self,msg):
-        self.proc.stdin.write((json.dumps(msg,separators=(",",":"))+"\n").encode());self.proc.stdin.flush()
+        raw=(json.dumps(msg,separators=(",",":"),allow_nan=False)+"\n").encode()
+        if len(raw)>65536:raise ValueError("MCP request too large")
+        view=memoryview(raw)
+        with selectors.DefaultSelector() as sel:
+            sel.register(self.proc.stdin,selectors.EVENT_WRITE)
+            while view:
+                if not sel.select(min(.2,self.remaining())):continue
+                try:view=view[os.write(self.proc.stdin.fileno(),view):]
+                except BlockingIOError:continue
     def receive(self,ident):
         with selectors.DefaultSelector() as sel:
             sel.register(self.proc.stdout,selectors.EVENT_READ)
-            while time.monotonic()<self.deadline:
+            while self.remaining()>0:
                 if b"\n" in self.buffer:
                     raw,_,rest=self.buffer.partition(b"\n");self.buffer=bytearray(rest)
                     data=json.loads(raw)
@@ -99,7 +113,7 @@ class Stdio:
                         if data.get("error") or not isinstance(data.get("result"),dict):raise ValueError("MCP request rejected")
                         return data["result"]
                     continue
-                if not sel.select(max(0,self.deadline-time.monotonic())):break
+                if not sel.select(min(.2,self.remaining())):continue
                 chunk=os.read(self.proc.stdout.fileno(),65536)
                 if not chunk:raise ValueError("MCP server closed the stream")
                 self.buffer.extend(chunk)

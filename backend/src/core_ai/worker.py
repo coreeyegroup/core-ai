@@ -282,8 +282,9 @@ def main():
         try:
             while not stopping.is_set():
                 try:
+                    limit=execution_policy.get().max_parallel_inference
                     with active_lock:
-                        full=len(active_inference)>=4
+                        full=len(active_inference)>=limit
                     if full:
                         stopping.wait(.25)
                         continue

@@ -20,6 +20,7 @@ import installation_review
 import native_profiles
 import native_execution
 import package_runtime
+import repository_mcp
 
 MAX_FILE=4*1024*1024
 MAX_OUTPUT=6*1024*1024
@@ -107,7 +108,11 @@ def build_catalog(root):
         programs.append(item)
     for row in rows.values():
         if "next_action" not in row:row.update(installation_review.classify(row["repository"],{}))
-    return {"schema":1,"programs":programs,"repositories":list(rows.values()),"native":installation_review.native_evidence(root),"native_profiles":native_profiles.evidence(root),"native_execution":native_execution.status(root),"packages":package_runtime.evidence(root)}
+    packages=package_runtime.evidence(root)
+    for item in repository_mcp.catalog(root,packages):
+        programs.append(item)
+        if item["repository"] in rows:rows[item["repository"]]["recipes"].append(item["id"])
+    return {"schema":1,"programs":programs,"repositories":list(rows.values()),"native":installation_review.native_evidence(root),"native_profiles":native_profiles.evidence(root),"native_execution":native_execution.status(root),"packages":packages}
 
 def catalog(root):
     with CATALOG_LOCK:
@@ -204,6 +209,19 @@ def execute(root,request,temp_root):
     plan=None
     record={"id":ident,"recipe":name,"state":"failed"}
     try:
+        if name.startswith("mcp-"):
+            if request["extension"] is not None or request["file_data"] is not None:
+                raise ValueError("This MCP tool accepts JSON arguments only")
+            # Use the existing job authorization, slot, cancellation and exact version contract.
+            row=next((x for x in repository_mcp.catalog(root) if x["id"]==name),None)
+            if row is None:raise ValueError("Original MCP tool is not currently qualified")
+            plan={"repo":row["repository"],"commit":row["commit"],"image":row["image"]}
+            record.update(repo=plan["repo"],commit=plan["commit"],image=plan["image"])
+            if job is not None and (plan["commit"]!=request["expected_commit"] or plan["image"]!=request["expected_image"]):
+                raise ValueError("Queued version no longer matches reviewed runtime")
+            result=repository_mcp.execute(root,name,request["values"],plan["commit"],plan["image"],container=container,signal=signal)
+            record["state"]="succeeded"
+            return {"id":ident,"state":"succeeded","recipe":name,**result}
         with tempfile.TemporaryDirectory(dir=temp_root,prefix="job-") as directory:
             work=Path(directory)
             plan,args=prepare(root,name,request["values"],request["extension"],request["file_data"],work,container)
