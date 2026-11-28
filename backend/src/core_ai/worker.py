@@ -230,13 +230,20 @@ def process_programs():
     log=logging.getLogger('core_ai.programs')
     while not stopping.is_set():
         try:
-            missions.advance()
             job=program_jobs.claim()
             if job: program_jobs.process(job,stopping)
             else: stopping.wait(.5)
         except Exception as exc:
             log.error('Program/mission worker interrupted: %s',type(exc).__name__)
             stopping.wait(2)
+
+def process_missions():
+    import logging
+    log=logging.getLogger('core_ai.missions')
+    while not stopping.is_set():
+        try:missions.advance()
+        except Exception as exc:log.error('Mission scheduler interrupted: %s',type(exc).__name__)
+        stopping.wait(.5)
 
 def process_inference(kind,run):
     try:
@@ -277,6 +284,8 @@ def main():
         file_thread.start()
         program_thread=threading.Thread(target=process_programs,daemon=True)
         program_thread.start()
+        mission_thread=threading.Thread(target=process_missions,daemon=True)
+        mission_thread.start()
         last_automation=None
         pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix="core-ai-inference")
         try:
@@ -305,6 +314,7 @@ def main():
             webhook_thread.join(timeout=6)
             file_thread.join(timeout=22)
             program_thread.join(timeout=5)
+            mission_thread.join(timeout=5)
 
 if __name__ == '__main__':
     main()

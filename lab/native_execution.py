@@ -308,7 +308,7 @@ def status(root):
     for ident,r in receipts(root):
         p=r["plan"]
         out.append({"profile":p["profile"],"model":p["model"],"mode":p["mode"],"report_id":ident,
-                    "state":"qualification-recorded","model_digest":p["model_digest"],"evidence":r["evidence"]})
+                    "state":"qualification-recorded","model_digest":p["model_digest"],"evidence":r["evidence"],"sources":[{"repository":s["repo"],"commit":s["commit"],"profile":s["profile"]} for s in p["sources"]]})
     return out
 
 def main():

@@ -50,8 +50,10 @@ def view(user=Depends(auth.session)):
 @router.put("")
 def configure(body:Policy,user=Depends(auth.session)):
     access.admin(user)
-    db.query("INSERT INTO settings(key,value) VALUES ('execution_policy',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(Jsonb(body.model_dump()),))
-    db.event("execution.policy.updated",user["id"],body.model_dump())
+    with db.connect() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(187875436)")
+        conn.execute("INSERT INTO settings(key,value) VALUES ('execution_policy',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(Jsonb(body.model_dump()),))
+        db.event("execution.policy.updated",user["id"],body.model_dump(),conn=conn)
     return body
 
 def admit_model(name,policy):

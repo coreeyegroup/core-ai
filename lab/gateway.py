@@ -21,6 +21,9 @@ import native_profiles
 import native_execution
 import package_runtime
 import repository_mcp
+import repository_cli
+
+REPOSITORY_ADAPTERS={"mcp-":repository_mcp,"cli-":repository_cli}
 
 MAX_FILE=4*1024*1024
 MAX_OUTPUT=6*1024*1024
@@ -109,9 +112,16 @@ def build_catalog(root):
     for row in rows.values():
         if "next_action" not in row:row.update(installation_review.classify(row["repository"],{}))
     packages=package_runtime.evidence(root)
-    for item in repository_mcp.catalog(root,packages):
+    for item in repository_mcp.catalog(root,packages)+repository_cli.catalog(root):
         programs.append(item)
-        if item["repository"] in rows:rows[item["repository"]]["recipes"].append(item["id"])
+        repo=item["repository"]
+        if repo not in rows:
+            # Additional repositories use the exact reviewed source, not a new hard-coded registry entry.
+            rows[repo]={"repository":repo,"commit":item["commit"],"source_present":True,"recipes":[],
+                "coverage":"partial-reviewed-recipes","family":"reviewed-runtime-adapter",
+                "next_action":"Review remaining original capabilities; a fixture does not qualify a whole repository.",
+                "installation_state":"reviewed-capability-fixture-passed"}
+        if rows[repo]["commit"]==item["commit"]:rows[repo]["recipes"].append(item["id"])
     return {"schema":1,"programs":programs,"repositories":list(rows.values()),"native":installation_review.native_evidence(root),"native_profiles":native_profiles.evidence(root),"native_execution":native_execution.status(root),"packages":packages}
 
 def catalog(root):
@@ -209,17 +219,18 @@ def execute(root,request,temp_root):
     plan=None
     record={"id":ident,"recipe":name,"state":"failed"}
     try:
-        if name.startswith("mcp-"):
+        adapter=next((module for prefix,module in REPOSITORY_ADAPTERS.items() if name.startswith(prefix)),None)
+        if adapter is not None:
             if request["extension"] is not None or request["file_data"] is not None:
-                raise ValueError("This MCP tool accepts JSON arguments only")
+                raise ValueError("This original capability accepts JSON arguments only")
             # Use the existing job authorization, slot, cancellation and exact version contract.
-            row=next((x for x in repository_mcp.catalog(root) if x["id"]==name),None)
-            if row is None:raise ValueError("Original MCP tool is not currently qualified")
+            row=next((x for x in adapter.catalog(root) if x["id"]==name),None)
+            if row is None:raise ValueError("Original capability is not currently qualified")
             plan={"repo":row["repository"],"commit":row["commit"],"image":row["image"]}
             record.update(repo=plan["repo"],commit=plan["commit"],image=plan["image"])
             if job is not None and (plan["commit"]!=request["expected_commit"] or plan["image"]!=request["expected_image"]):
                 raise ValueError("Queued version no longer matches reviewed runtime")
-            result=repository_mcp.execute(root,name,request["values"],plan["commit"],plan["image"],container=container,signal=signal)
+            result=adapter.execute(root,name,request["values"],plan["commit"],plan["image"],container=container,signal=signal)
             record["state"]="succeeded"
             return {"id":ident,"state":"succeeded","recipe":name,**result}
         with tempfile.TemporaryDirectory(dir=temp_root,prefix="job-") as directory:

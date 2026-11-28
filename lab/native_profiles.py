@@ -88,7 +88,7 @@ def verify(root,p,approval):
 def evidence(root):
     out=[]
     for name in PROFILES:
-        row={"profile":name,"registration":"not-probed","model_execution":"not-qualified"}
+        row={"profile":name,"repository":PROFILES[name]["repo"],"commit":PROFILES[name]["commit"],"registration":"not-probed","model_execution":"not-qualified"}
         try:
             folder=manager.safe_path(root,"reports","native-profiles")
             if folder.is_dir():

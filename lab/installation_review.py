@@ -34,7 +34,7 @@ REVIEW={
 }
 
 def classify(repo,inventory):
-    family,action,candidates=REVIEW[repo]
+    family,action,candidates=REVIEW.get(repo,("unclassified","Review original installation requirements, entry points and tests.",[]))
     paths={f["path"] for f in inventory.get("files",[])}
     return {"family":family,"next_action":action,
         "entrypoints":[{"path":p,"present":p in paths} for p in candidates],
