@@ -9,7 +9,7 @@ from fastapi import FastAPI, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
-from . import __version__, auth, db, models, access, runs as run_queue, research as research_workflow, agent_runtime, program_gateway, capability_policy, execution_policy, skills
+from . import __version__, auth, db, models, access, runs as run_queue, research as research_workflow, agent_runtime, program_gateway, capability_policy, execution_policy, skills, task_manager
 
 @asynccontextmanager
 async def lifespan(app):
@@ -232,6 +232,9 @@ def inference(body: Inference, user: User):
     return {'ok': True}
 
 class Run(BaseModel):
+    metadata: task_manager.Metadata | None = None
+    revision: int | None = Field(default=None,ge=1)
+    retry_of: uuid.UUID | None = None
     skill_selection: skills.ChatSelection | None = None
     research: research_workflow.Specification | None = None
     project_id: uuid.UUID
@@ -260,15 +263,47 @@ def submit_run(body: Run, user: User):
         agent = access.agent(conn,user,body.agent_id)
         if not agent['enabled']:
             raise HTTPException(422, 'Choose an existing project and enabled agent.')
+        if body.retry_of:
+            source=task_manager.authorize(conn,body.retry_of,user,False)
+            if source['project_id']!=body.project_id or source['status'] not in task_manager.TERMINAL:
+                raise HTTPException(409,'A new attempt requires a terminal source in the same project.')
         snapshot = skills.snapshot(conn, agent['id'], body.prompt, body.skill_selection) if body.skill_selection is not None else None
         ident = run_queue.enqueue(conn, project_id=body.project_id, agent=agent, prompt=body.prompt,
                                   model=body.model, user_id=user['id'], timeout_seconds=body.timeout_seconds or execution_policy.get().task_seconds,
-                                  max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens,scheduled=bool(body.research and body.research.scheduled_for),skill_snapshot=snapshot)
+                                  max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens,scheduled=bool(body.research and body.research.scheduled_for),skill_snapshot=snapshot,retry_of=body.retry_of)
+        conn.execute('UPDATE runs SET task_workspace=true WHERE id=%s',(ident,))
+        if body.metadata is not None:
+            task_manager.apply_metadata(conn,ident,body.metadata)
         if body.research:
             if not body.prompt.strip() or '\x00' in body.prompt:
                 raise HTTPException(422,'Enter a nonempty research goal.')
             research_workflow.create(conn, ident, body.research)
     return {'id': ident}
+
+@app.put('/api/v1/task-manager/{ident}/configuration')
+def configure_task(ident:uuid.UUID,body:Run,user:User):
+    with db.connect() as conn:
+        row=task_manager.authorize(conn,ident,user,True)
+        if row['status']!='QUEUED' or not row['task_workspace'] or row['connection_id'] or row['task_deleted_at'] or row['task_archived_at'] or body.research or body.retry_of or conn.execute('SELECT 1 FROM research_workflows WHERE run_id=%s',(ident,)).fetchone():
+            raise HTTPException(409,'Only queued standalone agent tasks can change execution configuration.')
+        if body.revision is not None and body.revision!=row['task_revision']:
+            raise HTTPException(409,'Task changed. Refresh before editing.')
+        if body.project_id!=row['project_id']:
+            raise HTTPException(409,'Project cannot change on a queued task.')
+        agent=access.agent(conn,user,body.agent_id)
+        if not agent['enabled']:raise HTTPException(422,'Choose an enabled agent.')
+        context,versions=skills.snapshot(conn,agent['id'],body.prompt,body.skill_selection)
+        conn.execute("""UPDATE runs SET agent_id=%s,agent_version=%s,instructions=%s,prompt=%s,model=%s,
+            runtime_mode=%s,tools=%s,program_scope=%s,skill_context=%s,skill_versions=%s,timeout_seconds=%s,
+            max_output_tokens=%s,context_tokens=%s,task_revision=task_revision+1 WHERE id=%s""",
+            (agent['id'],agent['version'],agent['instructions'],body.prompt,body.model,agent['runtime_mode'],
+            db.Jsonb(agent['tools']),db.Jsonb(agent['program_scope']),context,db.Jsonb(versions),body.timeout_seconds or execution_policy.get(conn).task_seconds,
+            body.max_output_tokens,body.context_tokens,ident))
+        if body.metadata is not None:task_manager.apply_metadata(conn,ident,body.metadata)
+        db.event('task.configuration.updated',user['id'],{'agent_version':agent['version']},ident,conn)
+    return {'id':ident}
+
+app.include_router(task_manager.router)
 
 @app.get('/api/v1/runs/{ident}')
 def run_detail(ident: uuid.UUID, user: User):

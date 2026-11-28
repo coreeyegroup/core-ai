@@ -1,5 +1,6 @@
 """Administrator-configurable inference budgets and one shared model tool loop."""
 import json
+import os
 import time
 import httpx
 from fastapi import APIRouter, Depends
@@ -9,6 +10,11 @@ from . import auth,access,db,models
 
 router=APIRouter(prefix="/api/v1/execution-policy")
 
+def env_int(name,default,minimum,maximum):
+    try:value=int(os.environ.get(name,default))
+    except ValueError:value=default
+    return max(minimum,min(maximum,value))
+
 class Policy(BaseModel):
     model_config=ConfigDict(extra="forbid")
     model_read_seconds:int=Field(default=120,ge=15,le=600)
@@ -17,6 +23,8 @@ class Policy(BaseModel):
     task_seconds:int=Field(default=600,ge=60,le=3600)
     max_turns:int=Field(default=6,ge=1,le=24)
     max_calls:int=Field(default=8,ge=1,le=40)
+    queue_capacity:int=Field(default_factory=lambda:env_int('CORE_AI_QUEUE_CAPACITY',20,1,500),ge=1,le=500)
+    workspace_queue_reserve:int=Field(default_factory=lambda:env_int('CORE_AI_WORKSPACE_QUEUE_RESERVE',4,0,499),ge=0,le=499)
     max_parallel_inference:int=Field(default=1,ge=1,le=4)
     max_parallel_automation:int=Field(default=1,ge=1,le=4)
     max_model_gib:float=Field(default=0,ge=0,le=1024,allow_inf_nan=False)
@@ -51,6 +59,7 @@ def view(user=Depends(auth.session)):
 def configure(body:Policy,user=Depends(auth.session)):
     access.admin(user)
     with db.connect() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(187875435)")
         conn.execute("SELECT pg_advisory_xact_lock(187875436)")
         conn.execute("INSERT INTO settings(key,value) VALUES ('execution_policy',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(Jsonb(body.model_dump()),))
         db.event("execution.policy.updated",user["id"],body.model_dump(),conn=conn)

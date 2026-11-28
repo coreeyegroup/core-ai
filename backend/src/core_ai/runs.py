@@ -5,7 +5,7 @@ import uuid
 from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
-from . import db, skills
+from . import db, skills, execution_policy
 
 
 def enqueue(conn, *, project_id, agent, prompt, model, user_id, connection_id=None, request_id=None,
@@ -41,8 +41,9 @@ def admit(conn, *, automation=False):
             count(*) FILTER (WHERE connection_id IS NOT NULL) AS automation
         FROM runs WHERE status IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
     """).fetchone()
-    total = queue_setting('CORE_AI_QUEUE_CAPACITY', default=20, minimum=1, maximum=500)
-    reserve = queue_setting('CORE_AI_WORKSPACE_QUEUE_RESERVE', default=4, minimum=0, maximum=total-1)
+    policy=execution_policy.get(conn)
+    total=policy.queue_capacity
+    reserve=min(policy.workspace_queue_reserve,total-1)
     if usage['total'] >= total:
         raise HTTPException(409, 'The inference queue is full. Wait or cancel an existing task.')
     if automation and usage['automation'] >= total-reserve:

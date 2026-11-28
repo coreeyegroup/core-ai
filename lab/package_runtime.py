@@ -23,6 +23,8 @@ RECIPES={
   "repo":"egonex-ai/understand-anything","commit":"b232f356446295e4eaa05b9b285e08ce5cd5e8a0","base":NODE_BASE,
   "required":["package.json","pnpm-lock.yaml","pnpm-workspace.yaml","understand-anything-plugin/packages/mcp/package.json"],
   "build":"""USER root
+RUN --network=default apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+RUN --network=none git --version
 RUN --network=default npm install --prefix /opt/pnpm --ignore-scripts --no-audit --no-fund pnpm@10.6.2
 ENV PATH=/opt/pnpm/node_modules/.bin:$PATH HOME=/tmp/package-home
 RUN --network=none mkdir -p /tmp/package-home /opt/upstream && chown -R 1000:1000 /tmp/package-home /opt/upstream
