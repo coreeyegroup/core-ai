@@ -153,8 +153,8 @@ def enqueue(conn,ident,user,body):
         (generation,ident,question,answer,user['id'],body.request_id,digest,body.model,body.mode,body.instructions,body.project_id,body.temperature,body.max_tokens))
     context, versions = skills.snapshot(conn, body.agent_id, body.content, body.skill_selection)
     conn.execute('''UPDATE chat_generations SET agent_id=%s,agent_instructions=%s,skill_context=%s,
-                 skill_versions=%s,program_tools=%s,program_scope=%s WHERE id=%s''',
-                 (body.agent_id, profile['instructions'] if profile else '', context, Jsonb(versions),Jsonb(program_tools),Jsonb(profile['program_scope'] if profile else []), generation))
+                 skill_versions=%s,program_tools=%s,program_scope=%s,project_agent_context=%s WHERE id=%s''',
+                 (body.agent_id, profile['instructions'] if profile else '', context, Jsonb(versions),Jsonb(program_tools),Jsonb(profile['program_scope'] if profile else []), access.project_agent_guidance(conn,body.project_id,body.agent_id), generation))
     conn.execute('UPDATE conversations SET agent_id=%s WHERE id=%s',(body.agent_id,ident))
     title=body.content.strip().splitlines()[0][:70] if count==0 and row['title']=='New chat' else row['title']
     conn.execute('''UPDATE conversations SET title=%s,model=%s,mode=%s,instructions=%s,project_id=%s,temperature=%s,max_tokens=%s,updated_at=now() WHERE id=%s''',
@@ -379,6 +379,7 @@ def context(row):
     if not user:raise ValueError('The requesting account is inactive.')
     access.writer(user)
     if row.get('agent_instructions'):system+='\nAgent profile instructions:\n'+row['agent_instructions']
+    if row.get('project_agent_context'):system+='\nProject-specific agent guidance:\n'+row['project_agent_context']
     system += row.get('skill_context', '')
     if row['project_id']:
         with db.connect() as conn:p=access.project(conn,user,row['project_id'])

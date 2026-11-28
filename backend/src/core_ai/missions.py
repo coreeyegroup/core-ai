@@ -199,6 +199,7 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
                 if step.get("skill_selection"):
                     skills.snapshot(conn,profile["id"],step["prompt"],skills.ChatSelection.model_validate(step["skill_selection"]))
                 step["agent_version"]=profile["version"]
+                step["project_agent_context"]=access.project_agent_guidance(conn,row['project_id'],profile['id'])
                 if reviewed:
                     selected=reviewed["programs"]
                     scope=profile.get("program_scope",[])
@@ -325,10 +326,10 @@ def enqueue_step(conn,row,step,outputs,user):
             profile={**profile,"program_scope":step["program_scope"]}
         if step.get('trading'):
             saved,body,prompt=project_trading.validate_mission_step(conn,row['project_id'],user,step)
-            return project_trading.enqueue_analysis(conn,row['project_id'],user,saved,body,profile,prompt)
+            return project_trading.enqueue_analysis(conn,row['project_id'],user,saved,body,profile,prompt,project_agent_context=step.get('project_agent_context',''))
         selection=skills.ChatSelection.model_validate(step["skill_selection"]) if step.get("skill_selection") else None
         snapshot=skills.snapshot(conn,profile["id"],prompt,selection) if selection else None
-        ident=runs.enqueue(conn,project_id=row["project_id"],agent=profile,prompt=prompt,model=step["model"],user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,skill_snapshot=snapshot)
+        ident=runs.enqueue(conn,project_id=row["project_id"],agent=profile,prompt=prompt,model=step["model"],user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,skill_snapshot=snapshot,project_agent_context=step.get('project_agent_context',''))
     return ident
 
 def successful(history):

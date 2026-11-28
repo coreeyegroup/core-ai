@@ -115,7 +115,7 @@ def submit(body:Submit,user=Depends(auth.session)):
         # This job is analysis-only even if the selected profile normally has tools.
         run=runs.enqueue(conn,project_id=body.project_id,agent={**planner,"instructions":instructions,"runtime_mode":"analysis","tools":[],"program_scope":[]},
             prompt=prompt,model=body.model,user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,
-            max_output_tokens=4096,context_tokens=16384,skill_snapshot=("",[]))
+            max_output_tokens=4096,context_tokens=16384,skill_snapshot=("",[]),project_agent_context='')
         ident=uuid.uuid4()
         conn.execute("INSERT INTO master_plans(id,owner_id,project_id,planner_run,objective,model,capabilities) VALUES (%s,%s,%s,%s,%s,%s,%s)",
             (ident,user["id"],body.project_id,run,body.objective,body.model,Jsonb(capabilities)))

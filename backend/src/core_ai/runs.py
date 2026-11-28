@@ -5,11 +5,11 @@ import uuid
 from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
-from . import db, skills, execution_policy
+from . import db, skills, execution_policy, access
 
 
 def enqueue(conn, *, project_id, agent, prompt, model, user_id, connection_id=None, request_id=None,
-            timeout_seconds=300, max_output_tokens=2048, context_tokens=8192, retry_of=None, skill_snapshot=None, operation='generation', scheduled=False, project_instructions=None):
+            timeout_seconds=300, max_output_tokens=2048, context_tokens=8192, retry_of=None, skill_snapshot=None, operation='generation', scheduled=False, project_instructions=None, project_agent_context=None):
     if scheduled:
         conn.execute('SELECT pg_advisory_xact_lock(187875435)')
     else:
@@ -22,6 +22,8 @@ def enqueue(conn, *, project_id, agent, prompt, model, user_id, connection_id=No
     if project_instructions is None and project_id is not None:
         project=conn.execute('SELECT instructions FROM projects WHERE id=%s',(project_id,)).fetchone()
         project_instructions=project['instructions'] if project else ''
+    if project_agent_context is None:
+        project_agent_context=access.project_agent_guidance(conn,project_id,agent.get('id')) if operation=='generation' else ''
     ident = uuid.uuid4()
     conn.execute("""
         INSERT INTO runs(id,project_id,agent_id,agent_version,instructions,prompt,model,status,
@@ -30,6 +32,7 @@ def enqueue(conn, *, project_id, agent, prompt, model, user_id, connection_id=No
     """, (ident, project_id, agent.get('id'), agent.get('version'), agent.get('instructions', ''), prompt, model,
           'SCHEDULED' if scheduled else 'QUEUED', user_id, agent.get('runtime_mode', 'analysis'), Jsonb(agent.get('tools', [])), connection_id, request_id,
           timeout_seconds, max_output_tokens, context_tokens, retry_of, operation, context, Jsonb(versions),Jsonb(agent.get('program_scope',[])),project_instructions))
+    conn.execute('UPDATE runs SET project_agent_context=%s WHERE id=%s',(project_agent_context,ident))
     detail = {'agent_version': agent.get('version')}
     if connection_id is not None:
         detail['connection_id'] = str(connection_id)

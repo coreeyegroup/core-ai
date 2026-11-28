@@ -66,3 +66,18 @@ def test_optional_project_capability(signed,work):
     other=signed.post('/api/v1/projects',json={'name':'Trading research','category':'Trading','trading_enabled':True}).json()['id']
     assert signed.get('/api/v1/projects/'+other+'/trading').status_code==200
     assert state()['trading_enabled'] is False
+
+
+def test_project_agent_guidance_is_local_and_frozen(signed,work):
+    p=work['project_id'];a=work['agent_id'];path='/api/v1/projects/'+p+'/agents/'+a
+    assert signed.put(path,json={'role':'Reviewer','instructions':'Local review checklist'}).status_code==200
+    assert signed.put(path,json={'role':'Lead reviewer'}).status_code==200
+    assert signed.get('/api/v1/projects/'+p+'/agents').json()[0]['project_agent_instructions']=='Local review checklist'
+    ident=signed.post('/api/v1/runs',json=work).json()['id']
+    assert signed.get('/api/v1/runs/'+ident).json()['project_agent_context']=='Local review checklist'
+    other=signed.post('/api/v1/projects',json={'name':'Other project'}).json()['id']
+    another=signed.post('/api/v1/runs',json={**work,'project_id':other}).json()['id']
+    assert signed.get('/api/v1/runs/'+another).json()['project_agent_context']==''
+    assert signed.put(path,json={'role':'Lead reviewer','instructions':''}).status_code==200
+    assert signed.get('/api/v1/projects/'+p+'/agents').json()[0]['project_agent_instructions']==''
+    assert signed.get('/api/v1/runs/'+ident).json()['project_agent_context']=='Local review checklist'

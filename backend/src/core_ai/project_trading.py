@@ -344,11 +344,11 @@ Objective: """+body.objective+"\nSchema: "+compact(Candidate.model_json_schema()
     digest=hashlib.sha256(json.dumps(evidence,sort_keys=True,ensure_ascii=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
     return prompt,digest
 
-def enqueue_analysis(conn,project_id,user,row,body,agent,prompt):
+def enqueue_analysis(conn,project_id,user,row,body,agent,prompt,project_agent_context=None):
     if not agent['enabled'] or agent['deleted_at']:raise HTTPException(422,'Choose an enabled agent.')
     snap=skills.snapshot(conn,agent['id'],body.objective,body.skill_selection)
     run=runs.enqueue(conn,project_id=project_id,agent=agent,prompt=prompt,model=body.model,user_id=user['id'],skill_snapshot=snap,
-        timeout_seconds=body.timeout_seconds or execution_policy.get(conn).task_seconds,max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens)
+        timeout_seconds=body.timeout_seconds or execution_policy.get(conn).task_seconds,max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens,project_agent_context=project_agent_context)
     if agent['runtime_mode']=='analysis':
         conn.execute('UPDATE runs SET response_schema=%s WHERE id=%s',(Jsonb(Candidate.model_json_schema()),run))
     task_manager.apply_metadata(conn,run,task_manager.Metadata(title='COREI analysis · '+body.instrument,tags=['trading','corei']))

@@ -231,3 +231,15 @@ def test_chat_and_task_claims_can_overlap_when_configured(signed,work):
     worker.finish(task['id'],'SUCCEEDED','Task answer')
     chat.finish(reply,'SUCCEEDED','Chat answer')
     assert signed.get('/api/v1/execution-policy/capacity').json()['active']==0
+
+
+def test_project_agent_guidance_is_snapshotted_for_chat(signed,work):
+    p=work['project_id'];a=work['agent_id'];path='/api/v1/projects/'+p+'/agents/'+a
+    assert signed.put(path,json={'role':'Researcher','instructions':'Local evidence checklist'}).status_code==200
+    ident=create(signed,project_id=p)
+    result,_=send(signed,ident,agent_id=a)
+    assert signed.put(path,json={'role':'Researcher','instructions':'Changed guidance'}).status_code==200
+    row=chat.claim()
+    assert str(row['id'])==result['id']
+    assert row['project_agent_context']=='Local evidence checklist'
+    assert 'Local evidence checklist' in chat.context(row)[0]['content']
