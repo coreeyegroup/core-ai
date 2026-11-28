@@ -1,0 +1,43 @@
+from core_ai import db
+
+def test_project_agent_assignment_and_access(signed,work):
+    from test_workspace import account
+    path='/api/v1/projects/'+work['project_id']+'/agents'
+    assert signed.get(path).json()==[]
+    body={'agent_id':work['agent_id'],'role':'Technical analyst'}
+    assert signed.put(path+'/'+work['agent_id'],json=body).status_code==200
+    rows=signed.get(path).json()
+    assert len(rows)==1 and rows[0]['id']==work['agent_id'] and rows[0]['project_role']=='Technical analyst'
+    assert signed.put(path+'/'+work['agent_id'],json={**body,'role':'Master agent'}).status_code==200
+    assert signed.get(path).json()[0]['project_role']=='Master agent'
+    editor,_=account(signed,'project-editor','EDITOR')
+    try:
+        assert editor.get(path).status_code==404
+        signed.put('/api/v1/projects/'+work['project_id']+'/members',json={'username':'project-editor','role':'EDITOR'})
+        assert editor.get(path).json()==[]
+        assert editor.put(path+'/'+work['agent_id'],json=body).status_code==404
+        assert editor.delete(path+'/'+work['agent_id']).status_code==404
+    finally:editor.close()
+    assert signed.delete(path+'/'+work['agent_id']).status_code==200
+    assert signed.get(path).json()==[]
+    assert signed.get('/api/v1/agents').json()[0]['id']==work['agent_id']
+
+def test_project_task_and_mission_scope(signed,work):
+    p=work['project_id']
+    other=signed.post('/api/v1/projects',json={'name':'Other'}).json()['id']
+    for project in [p,other]:
+        assert signed.post('/api/v1/runs',json={**work,'project_id':project}).status_code==201
+        payload={'title':'Check','objective':'Review','project_id':project,'steps':[{'id':'analysis','kind':'agent','agent_id':work['agent_id'],'model':work['model'],'prompt':'Review'}]}
+        assert signed.post('/api/v1/missions',json=payload).status_code==201
+    assert signed.get('/api/v1/task-manager?project_id='+p).json()['total']==1
+    missions=signed.get('/api/v1/missions?project_id='+p).json()
+    assert len(missions['templates'])==1 and missions['templates'][0]['project_id']==p
+
+def test_project_research_instructions_are_snapshotted(signed,work):
+    p=work['project_id']
+    assert signed.put('/api/v1/projects/'+p+'/instructions',json={'instructions':'Use verified project evidence only.'}).status_code==200
+    ident=signed.post('/api/v1/runs',json=work).json()['id']
+    row=signed.get('/api/v1/runs/'+ident).json()
+    assert row['project_instructions']=='Use verified project evidence only.'
+    signed.put('/api/v1/projects/'+p+'/instructions',json={'instructions':'Changed later.'})
+    assert signed.get('/api/v1/runs/'+ident).json()['project_instructions']=='Use verified project evidence only.'
