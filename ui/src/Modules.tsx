@@ -2,6 +2,7 @@ import {useEffect,useRef,useState, type FormEvent} from 'react';
 import {ArrowUpRight} from 'lucide-react';
 import {api} from './api';
 import ProgramsPanel from './ProgramsPanel';
+import TaskDirectory,{TaskMetadata} from './TaskDirectory';
 import MissionPanel from './MissionPanel';
 import AgentFactory from './AgentFactory';
 import ExecutionPolicy from './ExecutionPolicy';
@@ -223,8 +224,10 @@ function Agents({tick,refresh,go,handoff,openSkills,openTask,openChat}:{
 }
 function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:()=>void;go:(view:View)=>void;researchOnly?:boolean;setup?:RunSetup}){
  const readonly=useSession().role==='VIEWER';
- const {data:projects}=useData('projects',tick),{data:agents}=useData('agents',tick),{data:models}=useData('models?catalog=true',tick),{data:runs,error}=useData('runs',tick);
+ const {data:projects}=useData('projects',tick),{data:agents}=useData('agents',tick),{data:models}=useData('models?catalog=true',tick);
  const [id,setId]=useState(''),{data:detail,error:detailError}=useData(id?'runs/'+id:'runs',tick);
+ const [editing,setEditing]=useState<{id:string;revision:number}|null>(null),[retryOf,setRetryOf]=useState('');
+ const [prefill,setPrefill]=useState<Row|null>(null);
  const [err,setErr]=useState(''),[busy,setBusy]=useState(false),[research,setResearch]=useState(researchOnly),[calcs,setCalcs]=useState<number[]>([]);
  const [taskAgent,setTaskAgent]=useState(''),[taskPrompt,setTaskPrompt]=useState('');
  const [taskSkills,setTaskSkills]=useState<SkillSelection>({mode:'auto',selected:[]});
@@ -270,10 +273,29 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   if(setup.prompt&&fields&&(fields.namedItem('prompt') as HTMLTextAreaElement).value.trim())setPendingSetup(setup);
   else applySetup(setup);
  },[setup,agents,projects,models]);
+ useEffect(()=>{
+  if(!prefill||research||!formRef.current)return;
+  const fields=formRef.current.elements;
+  for(const [name,value] of Object.entries({project_id:prefill.project_id,agent_id:prefill.agent_id,model:prefill.model,prompt:prefill.prompt,task_title:prefill.task_title||'',task_priority:String(prefill.task_priority??1),task_tags:(prefill.task_tags||[]).join(', '),task_notes:prefill.task_notes||'',task_timeout:String(prefill.timeout_seconds??''),task_output:String(prefill.max_output_tokens??2048),task_context:String(prefill.context_tokens??8192)})){
+   const field=fields.namedItem(name) as HTMLInputElement|null;if(field)field.value=String(value??'');
+  }
+  setTaskAgent(prefill.agent_id);setTaskPrompt(prefill.prompt);setTaskSkills({mode:'auto',selected:[]});setPrefill(null);
+  if(detailsRef.current){detailsRef.current.open=true;detailsRef.current.scrollIntoView?.({block:'start'});}
+ },[prefill,research]);
+ function loadTask(row:Row,edit:boolean){
+  const prompt=formRef.current?.elements.namedItem('prompt') as HTMLTextAreaElement|null;
+  if(prompt?.value.trim()&&!window.confirm('Replace the unsaved task draft with this task configuration?'))return;
+  setEditing(edit?{id:row.id,revision:row.task_revision??1}:null);
+  setRetryOf(!edit&&['SUCCEEDED','FAILED','CANCELLED'].includes(row.status)?row.id:'');
+  setResearch(false);setPrefill(row);
+ }
+ function newTask(){setId('');setEditing(null);setRetryOf('');if(detailsRef.current){detailsRef.current.open=true;detailsRef.current.scrollIntoView?.({block:'start'});}}
  async function submit(e:FormEvent<HTMLFormElement>){
   e.preventDefault();
   const form=e.currentTarget,f=new FormData(form),field=(name:string)=>String(f.get(name)??'');
   const body={project_id:field('project_id'),agent_id:field('agent_id'),model:field('model'),prompt:field('prompt'),
+   metadata:{title:field('task_title'),priority:Number(field('task_priority')||1),tags:field('task_tags').split(',').map(t=>t.trim()).filter(Boolean),notes:field('task_notes')},
+   ...(editing?{revision:editing.revision}:retryOf?{retry_of:retryOf}:{}),
    skill_selection:{mode:taskSkills.mode,selected:taskSkills.mode==='manual'?taskSkills.selected.map(({collection_id,commit,path})=>({collection_id,commit,path})):[]},
    ...(!research?{...(field('task_timeout')?{timeout_seconds:Number(field('task_timeout'))}:{}),max_output_tokens:Number(field('task_output')),context_tokens:Number(field('task_context'))}:{}),
    ...(research?{research:{success_criteria:field('criteria'),queries:field('queries').split(/\r?\n/).map(v=>v.trim()).filter(Boolean),
@@ -282,8 +304,8 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
     calculations:calcs.map(n=>({label:field('label'+n),left:field('left'+n),right:field('right'+n),operation:field('operation'+n)}))}}:{})};
   setBusy(true);
   try{
-   const r=await api('runs','POST',body);
-   setId(r.id);
+   const r=await api(editing?'task-manager/'+editing.id+'/configuration':'runs',editing?'PUT':'POST',body);
+   setId(r.id);setEditing(null);setRetryOf('');
    (form.elements.namedItem('prompt') as HTMLTextAreaElement).value='';
    setTaskPrompt('');
    setErr('');refresh();
@@ -297,12 +319,16 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   finally{setBusy(false);}
  }
  return <section className="page">
-  <PageHead title={researchOnly?'Workflows':'Tasks'} subtitle={researchOnly?'Project research with cited evidence, checkpoints, and review.':'Queue work and inspect the recorded result.'}>{!researchOnly&&<button onClick={()=>go('Setup')}>Guided setup</button>}</PageHead>
-  <ErrorNote error={err||error||detailError}/>
-  <details ref={detailsRef} className="box" open={!id}><summary>{researchOnly?'New research run':'New task'}</summary>
+  <PageHead title={researchOnly?'Workflows':'Tasks'} subtitle={researchOnly?'Project research with cited evidence, checkpoints, and review.':'Queue work and inspect the recorded result.'}>{!researchOnly&&<button onClick={()=>go('Setup')}>Guided setup</button>}<button type="button" className="primary" onClick={newTask}>New task</button></PageHead>
+  <ErrorNote error={err||detailError}/>
+  <TaskDirectory tick={tick} selected={id} onSelect={setId} projects={projects||[]} agents={agents||[]} models={models?.models||[]} readonly={readonly} researchOnly={researchOnly} refresh={refresh}/>
+  <details ref={detailsRef} className="box" open={!id}><summary>{editing?'Edit queued task':retryOf?'Configure new attempt':researchOnly?'New research run':'New task'}</summary>
    {!readonly&&Array.isArray(availableProjects)&&!availableProjects.length&&
     <TaskProject go={go} onCreated={project=>{setCreatedProject(project);setSelectProject(project.id);refresh();}}/>}
    <form ref={formRef} className="form research-form" onSubmit={submit}>
+    {(editing||retryOf)&&<p className="panel-note">{editing?'Editing an unclaimed task.':'New attempt linked to original task.'} Review the current agent, model and skill selection before saving. The previous execution record is retained for new attempts. <button type="button" onClick={()=>{setEditing(null);setRetryOf('');}}>Use as new task instead</button></p>}
+    <div className="fields task-fields"><label>Task title<input name="task_title" maxLength={160} placeholder="Short descriptive name"/></label><label>Priority<select name="task_priority" defaultValue="1"><option value="0">Low</option><option value="1">Normal</option><option value="2">High</option><option value="3">Urgent</option></select></label><label>Tags<input name="task_tags" maxLength={600} placeholder="research, review"/></label></div>
+    <details><summary>Task notes (optional)</summary><label>Notes<textarea name="task_notes" maxLength={4000} rows={2}/></label></details>
     {pendingSetup&&<div className="actions setup-task-note"><p>Use the guided agent and sample prompt in this form?</p><button type="button" onClick={()=>applySetup(pendingSetup)}>Use setup draft</button><button type="button" onClick={()=>setPendingSetup(null)}>Keep current draft</button></div>}
     {setup&&!pendingSetup&&<p className="panel-note">Review the selected agent, choose a project and model, and describe the work before queuing.</p>}
     {!readonly&&Array.isArray(enabled)&&!enabled.length&&<div className="actions setup-task-note"><p>A task needs an enabled agent.</p><button type="button" onClick={()=>go('Setup')}>Set up an agent</button></div>}
@@ -312,7 +338,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
      <label>Model<select name="model" required defaultValue=""><option value="" disabled>Select model</option>{models?.models.filter((p:Row)=>generationModel(p as {name:string})).map((p:Row)=><option value={p.name} key={p.name}>{modelLabel(p as {name:string})}</option>)}</select></label>
     </div>
     {models&&(!models.available||!models.models?.length)&&<div className="actions setup-task-note"><p className="warn">{models.available?'No models are available.':'The model host is offline.'}</p><button type="button" onClick={()=>go('Models')}>Open Models</button></div>}
-    {!researchOnly&&<label>Execution<select value={research?'research':'agent'} onChange={e=>setResearch(e.target.value==='research')}><option value="agent">Agent settings</option><option value="research">Durable research</option></select></label>}
+    {!researchOnly&&<label>Execution<select disabled={!!editing} value={research?'research':'agent'} onChange={e=>setResearch(e.target.value==='research')}><option value="agent">Agent settings</option><option value="research">Durable research</option></select></label>}
     <label>{research?'Research goal':'Task instructions'}<textarea name="prompt" rows={4} required maxLength={20000} onChange={event=>setTaskPrompt(event.target.value)} placeholder="Describe the work and the expected result…"/></label>
     {taskAgent&&<div className="actions"><ChatSkills agent={taskAgent} prompt={taskPrompt.slice(0,16000)} value={taskSkills} change={setTaskSkills} disabled={readonly||busy}/><small>Instruction selection is separate from native runtime tools. Exact versions are saved with each task.</small></div>}
     {!research&&<details className="research-options"><summary>Task execution limits</summary><div className="fields">
@@ -342,7 +368,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
      </details>
      <label className="checkbox-label"><input type="checkbox" name="require_review" defaultChecked/>Review before saving the private report</label>
     </>}
-    <button className="primary" disabled={busy||readonly||(taskSkills.mode==='manual'&&!taskSkills.selected.length)||!availableProjects?.length||!enabled?.length||!models?.available||!models?.models.some((m:Row)=>generationModel(m as {name:string}))}>{research?'Queue research':'Queue task'}</button>
+    <button className="primary" disabled={busy||readonly||(taskSkills.mode==='manual'&&!taskSkills.selected.length)||!availableProjects?.length||!enabled?.length||!models?.available||!models?.models.some((m:Row)=>generationModel(m as {name:string}))}>{editing?'Save queued configuration':retryOf?'Queue new attempt':research?'Queue research':'Queue task'}</button>
    </form>
   </details>
   {id&&detail?.id===id&&<section className="box result"><header><span>Task result · <Status value={detail.status}/></span>
@@ -351,9 +377,13 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
     {detail.research&&['QUEUED','RUNNING'].includes(detail.status)&&<button disabled={readonly||busy} onClick={()=>void action('pause')}>Pause</button>}
     {detail.research&&detail.status==='PAUSED'&&<button disabled={readonly||busy} onClick={()=>void action('resume')}>Resume</button>}
     {detail.research&&['FAILED','CANCELLED'].includes(detail.status)&&<button disabled={readonly||busy} onClick={()=>void action('retry')}>Start new attempt</button>}
+    {!researchOnly&&!detail.research&&!detail.task_deleted_at&&!readonly&&<><button disabled={busy} onClick={()=>loadTask(detail,false)}>{['SUCCEEDED','FAILED','CANCELLED'].includes(detail.status)?'Edit & rerun':'Duplicate task'}</button>{detail.task_workspace&&detail.status==='QUEUED'&&!detail.automation&&!detail.task_archived_at&&<button disabled={busy} onClick={()=>loadTask(detail,true)}>Edit configuration</button>}</>}
+    <button type="button" onClick={()=>setId('')}>Close result</button>
     {detail.output&&<button onClick={()=>download(detail.output,'core-ai-'+id+'.md')}>Download result</button>}
    </div></header>
    <div className="meta">Agent v{detail.agent_version} · {detail.model} · {detail.id}</div>
+   <TaskMetadata key={detail.id+':'+(detail.task_revision??1)} detail={detail} readonly={readonly} refresh={refresh} onClose={()=>setId('')}/>
+   <details><summary>Execution configuration</summary><dl className="detail-grid"><dt>Project</dt><dd>{detail.project_id}</dd><dt>Agent</dt><dd>{detail.agent_id} · v{detail.agent_version}</dd><dt>Mode</dt><dd>{detail.runtime_mode}</dd><dt>Model</dt><dd>{detail.model}</dd><dt>Limits</dt><dd>{detail.timeout_seconds}s · {detail.context_tokens} context · {detail.max_output_tokens} output</dd><dt>Tools</dt><dd>{detail.tools?.join(', ')||'None'}</dd><dt>Program scope</dt><dd>{detail.program_scope?.join(', ')||'None'}</dd><dt>Retry of</dt><dd>{detail.retry_of||'—'}</dd></dl></details>
    <SkillVersions versions={detail.skill_versions}/>
    <p>{detail.prompt}</p><ErrorNote error={detail.error||''}/>
    {detail.research&&<ResearchDetails detail={detail} readonly={readonly||busy} action={action}/>}
@@ -364,14 +394,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
    <details><summary>Agent steps · {detail.steps?.length||0}</summary>{detail.steps?.map((s:Row)=><div className="log-line" key={s.id}><b>{s.step} · {s.kind} {s.tool}</b><details><summary>Input and result</summary><pre>{JSON.stringify({input:s.input,result:s.result},null,2)}</pre></details></div>)}</details>
    <details><summary>Execution timeline</summary>{detail.events?.map((e:Row)=><div className="log-line" key={e.id}><time>{when(e.created_at)}</time><b>{e.action}</b><code>{JSON.stringify(e.detail)}</code></div>)}</details>
   </section>}
-  <section className="box"><header>{researchOnly?'Research runs':'Recent tasks'} <span>Latest 100</span></header>
-   <div className="table-scroll"><table><thead><tr><th>Task</th><th>Project / agent</th><th>Model</th><th>Status</th><th>Created</th></tr></thead>
-    <tbody>{runs?.filter((r:Row)=>!researchOnly||r.research_phase).map((r:Row)=><tr key={r.id} aria-selected={r.id===id}>
-     <td><button className="link" onClick={()=>setId(r.id)}>{r.prompt.slice(0,70)}</button></td><td>{r.project}<small className="block">{r.agent}</small></td>
-     <td>{r.model}</td><td><Status value={r.status}/></td><td>{when(r.created_at)}</td>
-    </tr>)}</tbody></table></div>
-   {runs&&!runs.some((r:Row)=>!researchOnly||r.research_phase)&&<Empty>No runs submitted.</Empty>}
-  </section>
+  
  </section>;
 
 }

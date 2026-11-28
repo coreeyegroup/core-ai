@@ -388,3 +388,14 @@
  .catalog-record{grid-template-columns:minmax(0,1fr)}
  .catalog-record-actions{justify-content:flex-start}
 }
+
+/* Task directory: dense, responsive and bounded by server pagination. */
+.task-directory-controls{padding:var(--panel-inset);display:grid;gap:var(--space);border-bottom:1px solid var(--line)}
+.task-scope{flex-wrap:wrap}.task-scope button[aria-pressed=true],.task-stats button[aria-pressed=true]{background:var(--selection);border-color:var(--accent);color:var(--selected-text)}
+.task-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:4px}
+.task-stats button{display:flex;flex-direction:row;justify-content:space-between;min-width:0;padding:6px 8px;text-transform:capitalize}.task-stats b{font-variant-numeric:tabular-nums;font-size:calc(var(--ui-size) + 3px)}
+.task-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,130px),1fr));gap:6px;align-items:end}
+.task-filters label{display:grid;gap:2px;font-size:var(--meta-size);color:var(--muted);min-width:0}.task-filters .task-search{grid-column:span 2}.task-filters input,.task-filters select{width:100%}
+.task-table{max-height:min(54vh,630px);min-height:60px}.task-table table{min-width:790px}.task-table th{position:sticky;top:0;z-index:1}.task-table td{vertical-align:top;padding:5px 7px}.task-table td:first-child{width:28px}.task-title{max-width:280px;display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.task-tags{display:block;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-pagination{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:5px var(--panel-inset);border-top:1px solid var(--line);font-size:var(--label-size)}.task-directory-help{display:block;padding:0 var(--panel-inset) 6px}.task-metadata{border-bottom:1px solid var(--line)}.task-metadata .actions{flex-wrap:wrap}.task-metadata .form{padding-inline:0}
+@container(max-width:520px){.task-filters .task-search{grid-column:1/-1}.task-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
