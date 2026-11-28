@@ -87,7 +87,7 @@ export default function TaskDirectory({tick,selected,onSelect,projects,agents,mo
 }
 
 export function TaskMetadata({detail,readonly,refresh,onClose}:{detail:Row;readonly:boolean;refresh:()=>void;onClose:()=>void}){
- const [title,setTitle]=useState(detail.task_title||''),[priority,setPriority]=useState(detail.task_priority??1),[tags,setTags]=useState((detail.task_tags||[]).join(', ')),[notes,setNotes]=useState(detail.task_notes||'');
+ const [title,setTitle]=useState<string>(detail.task_title||''),[priority,setPriority]=useState<number>(detail.task_priority??1),[tags,setTags]=useState<string>((detail.task_tags||[]).join(', ')),[notes,setNotes]=useState<string>(detail.task_notes||'');
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
  const [editing,setEditing]=useState(false),[revision,setRevision]=useState(detail.task_revision??1);
  function toggleEditor(){if(editing){setEditing(false);return;}setTitle(detail.task_title||'');setPriority(detail.task_priority??1);setTags((detail.task_tags||[]).join(', '));setNotes(detail.task_notes||'');setRevision(detail.task_revision??1);setEditing(true);}

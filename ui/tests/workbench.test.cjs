@@ -549,9 +549,11 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   assert.ok(taskDirectory);
   assert.match(taskDirectory.textContent,/1 matching tasks/);
   assert.match(taskDirectory.querySelector('tbody').textContent,/QUEUED/);
-  await act(async()=>{input(taskDirectory.querySelector('input[type=search]'),'no matching task');await new Promise(resolve=>setTimeout(resolve,220));});
+  await act(async()=>{input(taskDirectory.querySelector('input[type=search]'),'no matching task');});
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,220));});
   assert.match(taskDirectory.textContent,/No matching tasks/);
-  await act(async()=>{button(taskDirectory,'Reset filters').click();await new Promise(resolve=>setTimeout(resolve,220));});
+  await act(async()=>{button(taskDirectory,'Reset filters').click();});
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,220));});
   assert.match(taskDirectory.textContent,/1 matching tasks/);
   assert.ok(button(task(),'Edit configuration'));
   assert.ok(button(task(),'Duplicate task'));
