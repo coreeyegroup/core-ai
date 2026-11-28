@@ -66,6 +66,7 @@ class Update(Plan):
     expected_version:int=Field(ge=1)
 class Start(Strict):
     version:int=Field(ge=1)
+    parallelism:int=Field(default=1,ge=1,le=4)
 class Control(Strict):
     action:Literal["pause","resume","cancel","retry"]
 
@@ -113,7 +114,7 @@ def user_projects(conn,user):
 def listing(user=Depends(auth.session)):
     ids=[p["id"] for p in access.allowed_projects(user)]
     return {"templates":db.query("SELECT * FROM mission_templates WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY updated_at DESC LIMIT 100",(user["id"],ids)),
-        "runs":db.query("SELECT id,template_id,project_id,title,version,status,cursor,created_at,finished_at,error FROM mission_runs WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY created_at DESC LIMIT 100",(user["id"],ids))}
+        "runs":db.query("SELECT id,template_id,project_id,title,version,status,cursor,parallelism,created_at,finished_at,error FROM mission_runs WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY created_at DESC LIMIT 100",(user["id"],ids))}
 
 @router.post("",status_code=201)
 def create(body:Plan,user=Depends(auth.session)):
@@ -179,8 +180,8 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
                     step["program_scope"]=[name for name in selected if "*" in scope or name in scope]
             steps.append(step)
         run_id=uuid.uuid4()
-        conn.execute("INSERT INTO mission_runs(id,template_id,owner_id,project_id,version,title,objective,steps,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'QUEUED')",
-            (run_id,ident,user["id"],row["project_id"],row["version"],row["title"],row["objective"],Jsonb(steps)))
+        conn.execute("INSERT INTO mission_runs(id,template_id,owner_id,project_id,version,title,objective,steps,status,parallelism) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'QUEUED',%s)",
+            (run_id,ident,user["id"],row["project_id"],row["version"],row["title"],row["objective"],Jsonb(steps),body.parallelism))
         db.event("mission.started",user["id"],{"id":str(run_id),"template":str(ident),"version":row["version"]},conn=conn)
         return {"id":run_id}
 
@@ -201,13 +202,15 @@ def control(ident:uuid.UUID,body:Control,user=Depends(auth.session)):
         row=owned_run(conn,user,ident,True)
         access.project(conn,user,row["project_id"],True)
         status=row["status"]
-        if body.action=="pause" and status in ("QUEUED","RUNNING"):
-            target="PAUSE_REQUESTED" if row["child_id"] else "PAUSED"
+        has_child=bool(row["child_id"] or row.get("active_children"))
+        if body.action=="pause" and status in ("QUEUED","RUNNING") and not row["error"]:
+            target="PAUSE_REQUESTED" if has_child else "PAUSED"
         elif body.action=="resume" and status=="PAUSED":target="QUEUED"
-        elif body.action=="retry" and status=="FAILED" and not row["child_id"]:target="QUEUED"
+        elif body.action=="retry" and status=="FAILED" and not has_child:target="QUEUED"
         elif body.action=="cancel" and status in (*ACTIVE,"PAUSED"):
             cancel_child(conn,row)
-            target="CANCEL_REQUESTED" if row["child_id"] else "CANCELLED"
+            for child in row.get("active_children",[]):cancel_child(conn,child)
+            target="CANCEL_REQUESTED" if has_child else "CANCELLED"
         else:raise HTTPException(409,"Action is not available in this mission state.")
         conn.execute("UPDATE mission_runs SET status=%s,error=NULL,finished_at=CASE WHEN %s='CANCELLED' THEN now() ELSE NULL END WHERE id=%s",(target,target,ident))
         db.event("mission."+body.action,user["id"],{"id":str(ident)},conn=conn)
@@ -270,6 +273,10 @@ def advance_one(conn,row):
     if condition and at_path(outputs[condition["step"]],condition["path"])!=condition["equals"]:
         conn.execute("UPDATE mission_runs SET cursor=cursor+1,history=history||%s,status='QUEUED' WHERE id=%s",(Jsonb([{"step":step["id"],"kind":step["kind"],"child_id":None,"status":"SKIPPED"}]),row["id"]))
         return
+    ident=enqueue_step(conn,row,step,outputs,user)
+    conn.execute("UPDATE mission_runs SET status='RUNNING',child_kind=%s,child_id=%s,error=NULL WHERE id=%s",(step["kind"],ident,row["id"]))
+
+def enqueue_step(conn,row,step,outputs,user):
     if step["kind"]=="program":
         values=resolve(step["values"],outputs)
         extension=data=None
@@ -294,7 +301,80 @@ def advance_one(conn,row):
         selection=skills.ChatSelection.model_validate(step["skill_selection"]) if step.get("skill_selection") else None
         snapshot=skills.snapshot(conn,profile["id"],prompt,selection) if selection else None
         ident=runs.enqueue(conn,project_id=row["project_id"],agent=profile,prompt=prompt,model=step["model"],user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,skill_snapshot=snapshot)
-    conn.execute("UPDATE mission_runs SET status='RUNNING',child_kind=%s,child_id=%s,error=NULL WHERE id=%s",(step["kind"],ident,row["id"]))
+    return ident
+
+def successful(history):
+    return {r["step"]:r for r in history if r["status"] in ("SUCCEEDED","SKIPPED")}
+
+def save_parallel(conn,row,history,active):
+    conn.execute("UPDATE mission_runs SET history=%s,active_children=%s,cursor=%s WHERE id=%s",
+        (Jsonb(history),Jsonb(active),len(successful(history)),row["id"]))
+
+def advance_parallel(conn,row):
+    """Persist each child before admitting dependants. Existing sequential runs are untouched."""
+    history=list(row["history"]);active=[];failure=row["error"]
+    for child in row["active_children"]:
+        table="program_jobs" if child["child_kind"]=="program" else "runs"
+        state=conn.execute("SELECT status FROM "+table+" WHERE id=%s",(child["child_id"],)).fetchone()
+        status=state["status"] if state else "FAILED"
+        if status in ("QUEUED","RUNNING","CANCEL_REQUESTED","SCHEDULED","PAUSED","WAITING_REVIEW"):
+            active.append(child)
+        else:
+            history.append({"step":child["step"],"kind":child["child_kind"],"child_id":child["child_id"],"status":status})
+            if status!="SUCCEEDED" and row["status"]!="CANCEL_REQUESTED":
+                failure=failure or "Child execution failed or was cancelled. Inspect its recorded result."
+    save_parallel(conn,row,history,active)
+    user=conn.execute("SELECT id,role FROM users WHERE id=%s AND enabled",(row["owner_id"],)).fetchone()
+    revoked=False
+    try:
+        if not user:raise ValueError("Account disabled.")
+        access.project(conn,user,row["project_id"],True)
+    except (ValueError,HTTPException):
+        revoked=True
+    if row["status"]=="CANCEL_REQUESTED" or revoked:
+        for child in active:cancel_child(conn,child)
+        if active:set_state(conn,row,"CANCEL_REQUESTED","Access revoked." if revoked else None)
+        else:set_state(conn,row,"CANCELLED","Access revoked." if revoked else None)
+        return
+    if failure:
+        for child in active:cancel_child(conn,child)
+        set_state(conn,row,"RUNNING" if active else "FAILED",failure)
+        return
+    completed=successful(history)
+    if len(completed)==len(row["steps"]):
+        set_state(conn,row,"SUCCEEDED")
+        return
+    if row["status"]=="PAUSE_REQUESTED":
+        set_state(conn,row,"PAUSE_REQUESTED" if active else "PAUSED")
+        return
+    for step in row["steps"]:
+        if len(active)>=row["parallelism"]:break
+        if step["id"] in completed or any(c["step"]==step["id"] for c in active):continue
+        if not set(step["depends_on"])<=completed.keys():continue
+        try:
+            with conn.transaction():
+                outputs={k:output_for(conn,completed[k]) for k in step["depends_on"]}
+                condition=step.get("when")
+                if condition and at_path(outputs[condition["step"]],condition["path"])!=condition["equals"]:
+                    skipped={"step":step["id"],"kind":step["kind"],"child_id":None,"status":"SKIPPED"}
+                    history.append(skipped);completed[step["id"]]=skipped
+                else:
+                    ident=enqueue_step(conn,row,step,outputs,user)
+                    active.append({"step":step["id"],"child_kind":step["kind"],"child_id":str(ident)})
+                save_parallel(conn,row,history,active)
+        except HTTPException as exc:
+            if exc.status_code==409 and isinstance(exc.detail,str) and 'queue is full' in exc.detail.lower():break
+            failure="Mission access, storage or step validation failed."
+        except (ValueError,KeyError,TypeError,OverflowError):
+            failure="Mission dependency, agent version, or input validation failed."
+        if failure:
+            for child in active:cancel_child(conn,child)
+            set_state(conn,row,"RUNNING" if active else "FAILED",failure)
+            return
+    if len(completed)==len(row["steps"]):
+        set_state(conn,row,"SUCCEEDED")
+    else:
+        set_state(conn,row,"RUNNING" if active else "QUEUED")
 
 def advance():
     # Eligible missions progress independently; an awaiting child does not block others.
@@ -302,7 +382,9 @@ def advance():
         rows=conn.execute("SELECT * FROM mission_runs WHERE status IN ('QUEUED','RUNNING','PAUSE_REQUESTED','CANCEL_REQUESTED') ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 30").fetchall()
         for row in rows:
             try:
-                with conn.transaction():advance_one(conn,row)
+                with conn.transaction():
+                    if row.get("parallelism",1)>1:advance_parallel(conn,row)
+                    else:advance_one(conn,row)
             except HTTPException as exc:
                 if exc.status_code!=409 or not isinstance(exc.detail,str) or 'queue is full' not in exc.detail.lower():
                     set_state(conn,row,"FAILED","Mission access, storage or step validation failed.")
