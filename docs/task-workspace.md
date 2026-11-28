@@ -8,7 +8,7 @@ The existing durable inference runs remain the source of truth. A separate task 
 
 - Create a task with title, priority, tags and notes; choose project, agent, model, skills and execution limits as before.
 - Edit metadata independently of the run status. Optimistic revision checks prevent unnoticed concurrent changes.
-- Change execution configuration only for queued standalone workspace tasks created after this release; the worker row lock prevents changes after claim. Managed mission/API runs and historical runs without explicit provenance cannot be rewritten. Agent and skill configuration is re-evaluated at edit time; choose required skills again.
+- Change execution configuration only for queued standalone workspace tasks created after this release, by the original requester, with a matching revision; the worker row lock prevents changes after claim. Managed mission/API runs and historical runs without explicit provenance cannot be rewritten. Agent and skill configuration is re-evaluated at edit time; choose required skills again.
 - Duplicate a standalone agent task or edit and rerun a terminal task. A terminal source is linked as retry_of; its output and provenance remain immutable. Durable research retains its own pause/resume/retry and scheduling workflow.
 - Cancel active tasks before moving to archive/trash. Bulk actions are explicitly confirmed, apply only to selected page rows, and report partial failures. Restore returns a task to the active directory. No permanent purge is provided.
 - Priority is organizational (sort/filter), not execution preemption. Scheduling and pause/resume remain supported by the existing durable research workflow; standard running tasks can be cancelled, not paused mid-inference.

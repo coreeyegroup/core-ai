@@ -286,8 +286,10 @@ def configure_task(ident:uuid.UUID,body:Run,user:User):
         row=task_manager.authorize(conn,ident,user,True)
         if row['status']!='QUEUED' or not row['task_workspace'] or row['connection_id'] or row['task_deleted_at'] or row['task_archived_at'] or body.research or body.retry_of or conn.execute('SELECT 1 FROM research_workflows WHERE run_id=%s',(ident,)).fetchone():
             raise HTTPException(409,'Only queued standalone agent tasks can change execution configuration.')
-        if body.revision is not None and body.revision!=row['task_revision']:
-            raise HTTPException(409,'Task changed. Refresh before editing.')
+        if row['requested_by']!=user['id']:
+            raise HTTPException(403,'Only the original requester can change execution configuration.')
+        if body.revision!=row['task_revision']:
+            raise HTTPException(409,'Task changed or revision missing. Refresh before editing.')
         if body.project_id!=row['project_id']:
             raise HTTPException(409,'Project cannot change on a queued task.')
         agent=access.agent(conn,user,body.agent_id)
@@ -316,6 +318,7 @@ def run_detail(ident: uuid.UUID, user: User):
         row['research'] = conn.execute("SELECT * FROM research_workflows WHERE run_id=%s", (ident,)).fetchone()
         if row['research'] and row['requested_by'] != user['id'] and user['role'] != 'ADMIN':
             raise HTTPException(404, 'Task not found.')
+        row['can_edit_configuration']=bool(row['task_workspace'] and row['requested_by']==user['id'] and row['status']=='QUEUED' and not row['research'] and not row['connection_id'] and not row['task_deleted_at'] and not row['task_archived_at'] and user['role']!='VIEWER')
         row['steps'] = conn.execute('SELECT * FROM agent_steps WHERE run_id=%s ORDER BY id',(ident,)).fetchall()
         row['events'] = conn.execute('SELECT * FROM events WHERE run_id=%s ORDER BY id',(ident,)).fetchall()
     return row

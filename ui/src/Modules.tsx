@@ -378,7 +378,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
     {detail.research&&['QUEUED','RUNNING'].includes(detail.status)&&<button disabled={readonly||busy} onClick={()=>void action('pause')}>Pause</button>}
     {detail.research&&detail.status==='PAUSED'&&<button disabled={readonly||busy} onClick={()=>void action('resume')}>Resume</button>}
     {detail.research&&['FAILED','CANCELLED'].includes(detail.status)&&<button disabled={readonly||busy} onClick={()=>void action('retry')}>Start new attempt</button>}
-    {!researchOnly&&!detail.research&&!detail.task_deleted_at&&!readonly&&<><button disabled={busy} onClick={()=>loadTask(detail,false)}>{['SUCCEEDED','FAILED','CANCELLED'].includes(detail.status)?'Edit & rerun':'Duplicate task'}</button>{detail.task_workspace&&detail.status==='QUEUED'&&!detail.automation&&!detail.task_archived_at&&<button disabled={busy} onClick={()=>loadTask(detail,true)}>Edit configuration</button>}</>}
+    {!researchOnly&&!detail.research&&!detail.task_deleted_at&&!readonly&&<><button disabled={busy} onClick={()=>loadTask(detail,false)}>{['SUCCEEDED','FAILED','CANCELLED'].includes(detail.status)?'Edit & rerun':'Duplicate task'}</button>{detail.can_edit_configuration&&<button disabled={busy} onClick={()=>loadTask(detail,true)}>Edit configuration</button>}</>}
     <button type="button" onClick={()=>setId('')}>Close result</button>
     {detail.output&&<button onClick={()=>download(detail.output,'core-ai-'+id+'.md')}>Download result</button>}
    </div></header>

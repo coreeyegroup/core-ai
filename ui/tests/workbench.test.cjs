@@ -111,7 +111,7 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   }
   if(options.method==='POST'&&key==='runs'&&!JSON.parse(options.body).research){
    const body=JSON.parse(options.body),id='guided-task';
-   responses['runs/'+id]={...body,id,status:'QUEUED',agent_version:1,task_workspace:true,task_title:body.metadata?.title||'',task_priority:body.metadata?.priority??1,task_revision:1,events:[]};
+   responses['runs/'+id]={...body,id,status:'QUEUED',agent_version:1,task_workspace:true,can_edit_configuration:true,task_title:body.metadata?.title||'',task_priority:body.metadata?.priority??1,task_revision:1,events:[]};
    responses.runs=[responses['runs/'+id],...responses.runs];
    result={id};
   }

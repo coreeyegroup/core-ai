@@ -37,12 +37,13 @@ def test_metadata_trash_restore_and_immutable_history(signed,work):
 def test_edit_queued_configuration_and_freeze_on_claim(signed,work):
     ident=signed.post('/api/v1/runs',json=work).json()['id']
     path='/api/v1/task-manager/'+ident+'/configuration'
-    body={**work,'prompt':'Revised task','context_tokens':4096,'max_output_tokens':512}
+    body={**work,'prompt':'Revised task','context_tokens':4096,'max_output_tokens':512,'revision':1}
     assert signed.put(path,json=body).status_code==200
     d=signed.get('/api/v1/runs/'+ident).json()
     assert d['prompt']=='Revised task' and d['context_tokens']==4096
-    worker.claim()
     assert signed.put(path,json=body).status_code==409
+    worker.claim()
+    assert signed.put(path,json={**body,'revision':2}).status_code==409
 
 def test_understand_anything_requires_git_in_image():
     from pathlib import Path
@@ -83,3 +84,22 @@ def test_new_attempt_preserves_original(signed,work):
     assert signed.get('/api/v1/task-manager?tag=review&priority=2').json()['total']==1
     assert signed.get('/api/v1/runs/'+original).json()['output']=='Original evidence'
     assert signed.post('/api/v1/runs',json={**work,'retry_of':new_id}).status_code==409
+
+def test_task_directory_and_edits_respect_project_access(signed,work):
+    from test_workspace import account
+    editor,_=account(signed,'task-editor','EDITOR')
+    viewer,_=account(signed,'task-viewer','VIEWER')
+    try:
+        ident=signed.post('/api/v1/runs',json=work).json()['id']
+        path='/api/v1/task-manager/'+ident
+        assert editor.get('/api/v1/task-manager').json()['total']==0
+        assert editor.patch(path,json={'title':'No access','revision':1}).status_code==404
+        for name,role in [('task-editor','EDITOR'),('task-viewer','VIEWER')]:
+            assert signed.put('/api/v1/projects/'+work['project_id']+'/members',json={'username':name,'role':role}).status_code==200
+        assert editor.get('/api/v1/task-manager').json()['total']==1
+        assert editor.put(path+'/configuration',json={**work,'revision':1}).status_code==403
+        assert not editor.get('/api/v1/runs/'+ident).json()['can_edit_configuration']
+        assert viewer.patch(path,json={'title':'Denied','revision':1}).status_code==403
+        assert editor.patch(path,json={'title':'Shared metadata','revision':1}).status_code==200
+    finally:
+        editor.close();viewer.close()
