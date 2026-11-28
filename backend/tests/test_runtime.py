@@ -78,3 +78,34 @@ def test_catalog_uses_reported_capabilities_without_hiding_unknown_models(signed
     assert {m['name']:m['capabilities'] for m in result['models']}=={
         'local:chat':['completion'],'local:vector':['embedding'],'local:unknown':None,
     }
+
+def test_configured_parallel_claims_share_chat_and_task_capacity(signed,work):
+    from core_ai import chat,execution_policy
+    policy=execution_policy.Policy().model_dump()
+    policy.update(max_parallel_inference=2,max_parallel_automation=1)
+    assert signed.put('/api/v1/execution-policy',json=policy).status_code==200
+    ids=[signed.post('/api/v1/runs',json=work).json()['id'] for _ in range(3)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(lambda _:worker.claim(),range(4)))
+    active=[r for r in results if r]
+    assert len(active)==2 and len({r['id'] for r in active})==2
+    assert chat.claim() is None
+    worker.finish(active[0]['id'],'SUCCEEDED',output='done')
+    assert worker.claim() is not None
+    assert worker.claim() is None
+
+def test_parallel_limit_reduction_drains_without_cancelling(signed,work):
+    from core_ai import execution_policy
+    policy=execution_policy.Policy().model_dump()
+    policy.update(max_parallel_inference=2,max_parallel_automation=1)
+    assert signed.put('/api/v1/execution-policy',json=policy).status_code==200
+    for _ in range(3):assert signed.post('/api/v1/runs',json=work).status_code==201
+    first,second=worker.claim(),worker.claim()
+    assert first and second
+    policy['max_parallel_inference']=1
+    assert signed.put('/api/v1/execution-policy',json=policy).status_code==200
+    assert worker.claim() is None
+    worker.finish(first['id'],'SUCCEEDED',output='done')
+    assert worker.claim() is None
+    worker.finish(second['id'],'SUCCEEDED',output='done')
+    assert worker.claim() is not None
