@@ -237,7 +237,7 @@ def test_project_agent_guidance_is_snapshotted_for_chat(signed,work):
     p=work['project_id'];a=work['agent_id'];path='/api/v1/projects/'+p+'/agents/'+a
     assert signed.put(path,json={'role':'Researcher','instructions':'Local evidence checklist'}).status_code==200
     ident=create(signed,project_id=p)
-    result,_=send(signed,ident,agent_id=a)
+    result,_=send(signed,ident,agent_id=a,project_id=p)
     assert signed.put(path,json={'role':'Researcher','instructions':'Changed guidance'}).status_code==200
     row=chat.claim()
     assert str(row['id'])==result['id']
