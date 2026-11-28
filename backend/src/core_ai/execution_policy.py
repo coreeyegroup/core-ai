@@ -17,11 +17,31 @@ class Policy(BaseModel):
     task_seconds:int=Field(default=600,ge=60,le=3600)
     max_turns:int=Field(default=6,ge=1,le=24)
     max_calls:int=Field(default=8,ge=1,le=40)
+    max_parallel_inference:int=Field(default=1,ge=1,le=4)
+    max_parallel_automation:int=Field(default=1,ge=1,le=4)
     max_model_gib:float=Field(default=0,ge=0,le=1024,allow_inf_nan=False)
 
-def get():
-    row=db.query("SELECT value FROM settings WHERE key='execution_policy'",one=True)
+def get(conn=None):
+    sql="SELECT value FROM settings WHERE key='execution_policy'"
+    row=conn.execute(sql).fetchone() if conn is not None else db.query(sql,one=True)
     return Policy.model_validate(row["value"]) if row else Policy()
+
+def inference_capacity(conn):
+    """Call under the shared claim lock when admitting a job."""
+    policy=get(conn)
+    row=conn.execute("""SELECT count(*) + (SELECT count(*) FROM chat_generations
+        WHERE status IN ('RUNNING','CANCEL_REQUESTED')) AS active,
+        count(*) FILTER (WHERE connection_id IS NOT NULL) AS automation
+        FROM runs WHERE status IN ('RUNNING','CANCEL_REQUESTED')""").fetchone()
+    return {"limit":policy.max_parallel_inference,
+            "automation_limit":min(policy.max_parallel_inference,policy.max_parallel_automation),
+            "active":row["active"],"automation":row["automation"]}
+
+@router.get("/capacity")
+def capacity(user=Depends(auth.session)):
+    access.admin(user)
+    with db.connect() as conn:
+        return inference_capacity(conn)
 
 @router.get("")
 def view(user=Depends(auth.session)):

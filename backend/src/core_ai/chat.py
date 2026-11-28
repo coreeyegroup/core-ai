@@ -323,8 +323,8 @@ def recover():
 def claim():
     with db.connect() as conn:
         conn.execute('SELECT pg_advisory_xact_lock(187875436)')
-        for table in ('runs','chat_generations'):
-            if conn.execute(f"SELECT id FROM {table} WHERE status IN ('RUNNING','CANCEL_REQUESTED') LIMIT 1").fetchone(): return None
+        capacity=execution_policy.inference_capacity(conn)
+        if capacity["active"]>=capacity["limit"]: return None
         row=conn.execute("SELECT * FROM chat_generations WHERE status='QUEUED' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
         if row:
             conn.execute("UPDATE chat_generations SET status='RUNNING',started_at=now(),lease_until=now()+interval '30 seconds' WHERE id=%s",(row['id'],))

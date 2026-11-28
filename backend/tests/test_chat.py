@@ -213,3 +213,21 @@ def test_inputs_bounded_and_mutation_protected(signed):
     assert signed.post('/api/v1/chat/conversations/'+ident+'/messages',json=bad).status_code==422
     bad['attachments']=[{'name':'one','content':'a'*20000},{'name':'two','content':'b'*20000}]
     assert signed.post('/api/v1/chat/conversations/'+ident+'/messages',json=bad).status_code==422
+
+def test_chat_and_task_claims_can_overlap_when_configured(signed,work):
+    from core_ai import execution_policy
+    policy=execution_policy.Policy().model_dump()
+    policy.update(max_parallel_inference=2,max_parallel_automation=1)
+    assert signed.put('/api/v1/execution-policy',json=policy).status_code==200
+    assert signed.post('/api/v1/runs',json=work).status_code==201
+    ident=create(signed)
+    send(signed,ident)
+    kind,task=worker.claim_work()
+    assert kind=='task' and task
+    kind,reply=worker.claim_work()
+    assert kind=='chat' and reply
+    assert worker.claim() is None and chat.claim() is None
+    assert signed.get('/api/v1/execution-policy/capacity').json()['active']==2
+    worker.finish(task['id'],'SUCCEEDED','Task answer')
+    chat.finish(reply,'SUCCEEDED','Chat answer')
+    assert signed.get('/api/v1/execution-policy/capacity').json()['active']==0

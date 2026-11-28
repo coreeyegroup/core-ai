@@ -1,4 +1,5 @@
-"""Single-slot durable worker. No shell, host administration or cross-product actions."""
+"""Bounded concurrent durable worker; one supervisor owns all active inference leases."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import signal
@@ -27,14 +28,17 @@ def claim(automation=None):
     with db.connect() as conn:
         # Also exclude a live run if a second worker is accidentally started.
         conn.execute('SELECT pg_advisory_xact_lock(187875436)')
-        if conn.execute("SELECT id FROM runs WHERE status IN ('RUNNING','CANCEL_REQUESTED') LIMIT 1").fetchone():
+        capacity=execution_policy.inference_capacity(conn)
+        if capacity["active"]>=capacity["limit"]:
             return None
-        if conn.execute("SELECT id FROM chat_generations WHERE status IN ('RUNNING','CANCEL_REQUESTED') LIMIT 1").fetchone():
+        automation_available=capacity["automation"]<capacity["automation_limit"]
+        if automation is True and not automation_available:
             return None
         row = conn.execute("""SELECT r.*, EXISTS (SELECT 1 FROM research_workflows w WHERE w.run_id=r.id) AS research
             FROM runs r WHERE status='QUEUED'
             AND (%s::boolean IS NULL OR (connection_id IS NOT NULL)=%s)
-            ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1""", (automation, automation)).fetchone()
+            AND (%s OR connection_id IS NULL)
+            ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1""", (automation, automation,automation_available)).fetchone()
         if row:
             row['claim_token'] = uuid.uuid4() if row['research'] else None
             conn.execute("""UPDATE runs SET status='RUNNING',started_at=coalesce(started_at,now()),
@@ -164,19 +168,22 @@ def heartbeat():
     while not stopping.is_set():
         try:
             db.query("INSERT INTO worker_status(id) VALUES ('main') ON CONFLICT(id) DO UPDATE SET heartbeat=now()")
-            # Single installed worker; only renew a lease while this process executes it.
-            if current[0]:
-                db.query("UPDATE runs SET lease_until=now()+interval '30 seconds' WHERE id=%s AND claim_token IS NOT DISTINCT FROM %s AND lease_until>now() AND status IN ('RUNNING','CANCEL_REQUESTED')", current[0])
+            # Renew each active lease independently. Snapshot under lock, then release it before I/O.
+            with active_lock:
+                active=list(active_inference.values())
+            for kind,ident,token in active:
+                if kind=="chat":
+                    db.query("UPDATE chat_generations SET lease_until=now()+interval '30 seconds' WHERE id=%s AND lease_until>now() AND status IN ('RUNNING','CANCEL_REQUESTED')",(ident,))
+                else:
+                    db.query("UPDATE runs SET lease_until=now()+interval '30 seconds' WHERE id=%s AND claim_token IS NOT DISTINCT FROM %s AND lease_until>now() AND status IN ('RUNNING','CANCEL_REQUESTED')",(ident,token))
             if current_file[0]:
                 db.query("UPDATE workspace_files SET lease_until=now()+interval '30 seconds' WHERE id=%s AND status='PROCESSING'",(current_file[0],))
-            if current_chat[0]:
-                db.query("UPDATE chat_generations SET lease_until=now()+interval '30 seconds' WHERE id=%s AND status IN ('RUNNING','CANCEL_REQUESTED')", (current_chat[0],))
         except Exception:
             pass
         stopping.wait(5)
 
-current = [None]
-current_chat = [None]
+active_lock=threading.Lock()
+active_inference={}
 current_file = [None]
 
 def claim_work(last_automation=None):
@@ -184,14 +191,18 @@ def claim_work(last_automation=None):
     with db.connect() as conn:
         research.promote_scheduled(conn)
     chat.recover()
+    with db.connect() as conn:
+        capacity=execution_policy.inference_capacity(conn)
+        if capacity["active"]>=capacity["limit"]:return None,None
+        automation_available=capacity["automation"]<capacity["automation_limit"]
     oldest = db.query("""
         SELECT kind FROM (
             SELECT CASE WHEN connection_id IS NULL THEN 'task' ELSE 'automation' END AS kind,
-                created_at,id FROM runs WHERE status='QUEUED'
+                created_at,id FROM runs WHERE status='QUEUED' AND (%s OR connection_id IS NULL)
             UNION ALL
             SELECT 'chat',created_at,id FROM chat_generations WHERE status='QUEUED'
         ) q ORDER BY ((kind='automation')=%s) NULLS LAST, created_at,id LIMIT 1
-    """, (last_automation,), one=True)
+    """, (automation_available,last_automation), one=True)
     if not oldest:
         return None, None
     kind = oldest['kind']
@@ -227,60 +238,68 @@ def process_programs():
             log.error('Program/mission worker interrupted: %s',type(exc).__name__)
             stopping.wait(2)
 
+def process_inference(kind,run):
+    try:
+        chat.execute(run,stopping) if kind=='chat' else execute(run)
+    except Exception as exc:
+        if kind=='chat':
+            chat.finish(run,'FAILED',error='Reply failed. Check model connectivity and retry.')
+        else:
+            if isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code==404:
+                message='The selected model is unavailable on the local provider.'
+            elif isinstance(exc,httpx.ConnectError):
+                message='The local model host is unreachable.'
+            elif isinstance(exc,(TimeoutError,httpx.TimeoutException)):
+                message='Inference timed out. Check the model host or the connection timeout.'
+            elif isinstance(exc,(ValueError,InterruptedError)):
+                message='Agent stopped: '+str(exc)[:350]
+            else:
+                message='Inference failed ('+type(exc).__name__+'). Check model availability and connectivity.'
+            if not (run.get('research') and stopping.is_set()):
+                finish(run['id'],'FAILED',error=message,claim_token=run['claim_token'])
+    finally:
+        with active_lock:
+            active_inference.pop(run['id'],None)
+
 def main():
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stopping.set())
-    # A session-level advisory lock guarantees one heartbeat owner across workers.
+    for sig in (signal.SIGTERM,signal.SIGINT):
+        signal.signal(sig,lambda *_:stopping.set())
+    # One scheduler/heartbeat owner, multiple bounded inference jobs.
     with db.connect() as lock:
-        lock.autocommit = True
+        lock.autocommit=True
         if not lock.execute('SELECT pg_try_advisory_lock(187875437) AS ok').fetchone()['ok']:
             raise SystemExit('Another CORE-AI worker is running.')
-        thread = threading.Thread(target=heartbeat, daemon=True)
+        thread=threading.Thread(target=heartbeat,daemon=True)
         thread.start()
-        webhook_thread = threading.Thread(target=webhooks.run, args=(stopping,), daemon=True)
+        webhook_thread=threading.Thread(target=webhooks.run,args=(stopping,),daemon=True)
         webhook_thread.start()
-        file_thread = threading.Thread(target=process_files, daemon=True)
+        file_thread=threading.Thread(target=process_files,daemon=True)
         file_thread.start()
         program_thread=threading.Thread(target=process_programs,daemon=True)
         program_thread.start()
-        last_automation = None
+        last_automation=None
+        pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix="core-ai-inference")
         try:
             while not stopping.is_set():
                 try:
-                    kind,run = claim_work(last_automation)
-                    if not run:
-                        stopping.wait(1)
+                    with active_lock:
+                        full=len(active_inference)>=4
+                    if full:
+                        stopping.wait(.25)
                         continue
-                    last_automation = kind == 'automation'
-                    if kind=='chat':
-                        current_chat[0]=run['id']
-                    else:
-                        current[0] = (run['id'], run['claim_token'])
-                    try:
-                        chat.execute(run,stopping) if kind=='chat' else execute(run)
-                    except Exception as exc:
-                        if kind=='chat':
-                            chat.finish(run,'FAILED',error='Reply failed. Check model connectivity and retry.')
-                        else:
-                            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
-                                message = 'The selected model is unavailable on the local provider.'
-                            elif isinstance(exc, httpx.ConnectError):
-                                message = 'The local model host is unreachable.'
-                            elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
-                                message = 'Inference timed out. Check the model host or the connection timeout.'
-                            elif isinstance(exc, (ValueError, InterruptedError)):
-                                message = 'Agent stopped: ' + str(exc)[:350]
-                            else:
-                                message = 'Inference failed (' + type(exc).__name__ + '). Check model availability and connectivity.'
-                            if not (run.get('research') and stopping.is_set()):
-                                finish(run['id'], 'FAILED', error=message, claim_token=run['claim_token'])
-                    finally:
-                        current[0] = None
-                        current_chat[0] = None
+                    kind,run=claim_work(last_automation)
+                    if not run:
+                        stopping.wait(.5)
+                        continue
+                    last_automation=kind=='automation'
+                    with active_lock:
+                        active_inference[run['id']]=(kind,run['id'],run.get('claim_token'))
+                    pool.submit(process_inference,kind,run)
                 except Exception:
                     stopping.wait(3)
         finally:
             stopping.set()
+            pool.shutdown(wait=True)
             thread.join(timeout=6)
             webhook_thread.join(timeout=6)
             file_thread.join(timeout=22)
