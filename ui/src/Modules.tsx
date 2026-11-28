@@ -22,9 +22,9 @@ import {useSession} from './Session';
 import {views,type View} from './layout';
 import {themes,type Appearance} from './appearance';
 type Row=Record<string,any>;
-export function useData(path:string,tick:number){
+export function useData(path:string|undefined,tick:number){
  const [data,setData]=useState<any>(null),[error,setError]=useState('');
- useEffect(()=>{let alive=true;api(path).then(x=>{if(alive){setData(x);setError('');}}).catch(e=>{if(alive)setError(e.message);});return()=>{alive=false;};},[path,tick]);
+ useEffect(()=>{if(!path)return;let alive=true;api(path).then(x=>{if(alive){setData(x);setError('');}}).catch(e=>{if(alive)setError(e.message);});return()=>{alive=false;};},[path,tick]);
  return {data,error};
 }
 const when=(v:string|null)=>v?new Date(v).toLocaleString():'—';
@@ -225,7 +225,7 @@ function Agents({tick,refresh,go,handoff,openSkills,openTask,openChat}:{
 function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:()=>void;go:(view:View)=>void;researchOnly?:boolean;setup?:RunSetup}){
  const readonly=useSession().role==='VIEWER';
  const {data:projects}=useData('projects',tick),{data:agents}=useData('agents',tick),{data:models}=useData('models?catalog=true',tick);
- const [id,setId]=useState(''),{data:detail,error:detailError}=useData(id?'runs/'+id:'runs',tick);
+ const [id,setId]=useState(''),{data:detail,error:detailError}=useData(id?'runs/'+id:undefined,tick);
  const [editing,setEditing]=useState<{id:string;revision:number}|null>(null),[retryOf,setRetryOf]=useState('');
  const [prefill,setPrefill]=useState<Row|null>(null);
  const [err,setErr]=useState(''),[busy,setBusy]=useState(false),[research,setResearch]=useState(researchOnly),[calcs,setCalcs]=useState<number[]>([]);

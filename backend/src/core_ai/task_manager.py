@@ -84,7 +84,9 @@ def edit(ident:uuid.UUID,body:Edit,user=Depends(auth.session)):
         row=authorize(conn,ident,user,True)
         if row['task_deleted_at']:raise HTTPException(409,'Restore the task first.')
         if row['task_revision']!=body.revision:raise HTTPException(409,'Task changed. Refresh before editing.')
-        apply_metadata(conn,ident,body)
+        current={k:row['task_'+k] for k in ('title','priority','tags','notes')}
+        current.update(body.model_dump(exclude_unset=True,exclude={'revision'}))
+        apply_metadata(conn,ident,Metadata.model_validate(current))
         db.event('task.metadata.updated',user['id'],run_id=ident,conn=conn)
     return {'id':ident,'revision':body.revision+1}
 

@@ -25,6 +25,9 @@ def test_metadata_trash_restore_and_immutable_history(signed,work):
     assert changed.status_code==200,changed.text
     assert signed.patch(path,json={'title':'stale','revision':1}).status_code==409
     assert signed.get('/api/v1/task-manager?q=Research%20alpha').json()['total']==1
+    assert signed.patch(path,json={'title':'Research beta','revision':2}).status_code==200
+    detail=signed.get('/api/v1/runs/'+ident).json()
+    assert detail['task_priority']==3 and detail['task_tags']==['research'] and detail['task_notes']=='Review later'
     assert signed.get('/api/v1/runs/'+ident).json()['prompt']==work['prompt']
     worker.claim();worker.finish(ident,'SUCCEEDED',output='Evidence')
     assert signed.delete(path).status_code==200
