@@ -145,3 +145,73 @@ def test_generation_model_admission():
     from core_ai import execution_policy
     with pytest.raises(ValueError,match="embedding-only"):
         execution_policy.admit_model("nomic-embed-text",execution_policy.Policy())
+
+def parallel_plan(signed,work):
+    from core_ai import execution_policy
+    policy=execution_policy.Policy().model_dump()
+    policy.update(max_parallel_inference=2)
+    assert signed.put('/api/v1/execution-policy',json=policy).status_code==200
+    base={"kind":"agent","agent_id":work["agent_id"],"model":work["model"],"prompt":"Review supplied evidence."}
+    plan={"title":"Parallel review","objective":"Compare independent reviews","project_id":work["project_id"],
+          "steps":[{"id":"a",**base},{"id":"b",**base},{"id":"join",**base,"depends_on":["a","b"]}]}
+    saved=signed.post('/api/v1/missions',json=plan)
+    assert saved.status_code==201,saved.text
+    started=signed.post('/api/v1/missions/'+saved.json()['id']+'/start',json={"version":1,"parallelism":2})
+    assert started.status_code==201,started.text
+    return '/api/v1/missions/runs/'+started.json()['id']
+
+def test_parallel_mission_dependency_join(signed,work):
+    from core_ai import missions
+    path=parallel_plan(signed,work)
+    missions.advance()
+    d=signed.get(path).json()
+    assert {x["step"] for x in d["active_children"]}=={"a","b"}
+    a,b=worker.claim(),worker.claim()
+    assert a and b and a["id"]!=b["id"]
+    worker.finish(a["id"],"SUCCEEDED",output="First evidence")
+    missions.advance()
+    assert worker.claim() is None
+    worker.finish(b["id"],"SUCCEEDED",output="Second evidence")
+    missions.advance()
+    joined=worker.claim()
+    assert joined and "First evidence" in joined["prompt"] and "Second evidence" in joined["prompt"]
+    worker.finish(joined["id"],"SUCCEEDED",output="Joined")
+    missions.advance()
+    d=signed.get(path).json()
+    assert d["status"]=="SUCCEEDED" and d["cursor"]==3 and not d["active_children"]
+
+def test_parallel_mission_pause_and_cancel(signed,work):
+    from core_ai import missions
+    path=parallel_plan(signed,work)
+    missions.advance()
+    assert signed.post(path+'/control',json={"action":"pause"}).json()["status"]=="PAUSE_REQUESTED"
+    a,b=worker.claim(),worker.claim()
+    worker.finish(a["id"],"SUCCEEDED",output="A")
+    worker.finish(b["id"],"SUCCEEDED",output="B")
+    missions.advance()
+    d=signed.get(path).json()
+    assert d["status"]=="PAUSED" and d["cursor"]==2
+    assert worker.claim() is None
+    assert signed.post(path+'/control',json={"action":"resume"}).json()["status"]=="QUEUED"
+    missions.advance()
+    assert signed.post(path+'/control',json={"action":"cancel"}).json()["status"]=="CANCEL_REQUESTED"
+    missions.advance()
+    assert signed.get(path).json()["status"]=="CANCELLED"
+    assert worker.claim() is None
+
+def test_parallel_mission_failure_drains_siblings_before_retry(signed,work):
+    from core_ai import missions
+    path=parallel_plan(signed,work)
+    missions.advance()
+    a,b=worker.claim(),worker.claim()
+    worker.finish(a["id"],"FAILED",error="fixture failure")
+    missions.advance()
+    assert signed.get(path).json()["status"]=="RUNNING"
+    assert db.query("SELECT status FROM runs WHERE id=%s",(b["id"],),one=True)["status"]=="CANCEL_REQUESTED"
+    worker.finish(b["id"],"SUCCEEDED",output="late")
+    missions.advance()
+    d=signed.get(path).json()
+    assert d["status"]=="FAILED" and not d["active_children"]
+    assert signed.post(path+'/control',json={"action":"retry"}).json()["status"]=="QUEUED"
+    missions.advance()
+    assert len(signed.get(path).json()["active_children"])==2
