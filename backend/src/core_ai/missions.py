@@ -6,7 +6,7 @@ from typing import Annotated,Any,Literal
 from fastapi import APIRouter,Depends,HTTPException
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 from psycopg.types.json import Jsonb
-from . import auth,access,db,runs,program_jobs,program_gateway,execution_policy,skills
+from . import auth,access,db,runs,program_jobs,program_gateway,execution_policy,skills,project_trading
 
 router=APIRouter(prefix="/api/v1/missions")
 ACTIVE=("QUEUED","RUNNING","PAUSE_REQUESTED","CANCEL_REQUESTED")
@@ -37,6 +37,11 @@ class Agent(StepBase):
     model:str=Field(pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")
     prompt:str=Field(min_length=1,max_length=12000)
     skill_selection:skills.ChatSelection|None=None
+    trading:project_trading.TradingStep|None=None
+    @model_validator(mode='after')
+    def trading_objective(self):
+        if self.trading and len(self.prompt)>2000:raise ValueError('Trading objective exceeds 2000 characters.')
+        return self
 
 Step=Annotated[Program|Agent,Field(discriminator="kind")]
 
@@ -61,6 +66,19 @@ class Plan(Strict):
         except (ValueError,TypeError): raise ValueError("Plan contains invalid JSON.") from None
         if len(raw.encode())>100000: raise ValueError("Plan exceeds 100 KB.")
         return self
+
+def serialize_plan(body):
+    payload=body.model_dump(mode='json')
+    for step in payload['steps']:
+        if step.get('trading') is None:step.pop('trading',None)
+    return payload
+
+def validate_trading_steps(conn,user,body):
+    for step in serialize_plan(body)['steps']:
+        if step.get('trading'):
+            project_trading.validate_mission_step(conn,body.project_id,user,step)
+            profile=access.agent(conn,user,uuid.UUID(step['agent_id']))
+            if not profile['enabled'] or profile['deleted_at']:raise HTTPException(422,'Choose an enabled agent.')
 
 class Update(Plan):
     expected_version:int=Field(ge=1)
@@ -125,9 +143,10 @@ def create(body:Plan,user=Depends(auth.session)):
     ident=uuid.uuid4()
     with db.connect() as conn:
         access.project(conn,user,body.project_id,True)
+        validate_trading_steps(conn,user,body)
         if conn.execute("SELECT count(*) AS n FROM mission_templates WHERE owner_id=%s",(user["id"],)).fetchone()["n"]>=100:
             raise HTTPException(409,"Mission template limit reached.")
-        conn.execute("INSERT INTO mission_templates(id,owner_id,project_id,title,objective,steps) VALUES (%s,%s,%s,%s,%s,%s)",(ident,user["id"],body.project_id,body.title,body.objective,Jsonb(body.model_dump(mode="json")["steps"])))
+        conn.execute("INSERT INTO mission_templates(id,owner_id,project_id,title,objective,steps) VALUES (%s,%s,%s,%s,%s,%s)",(ident,user["id"],body.project_id,body.title,body.objective,Jsonb(serialize_plan(body)["steps"])))
         db.event("mission.created",user["id"],{"id":str(ident)},conn=conn)
     return {"id":ident,"version":1}
 
@@ -139,7 +158,8 @@ def update(ident:uuid.UUID,body:Update,user=Depends(auth.session)):
         access.project(conn,user,row["project_id"],True)
         access.project(conn,user,body.project_id,True)
         if row["version"]!=body.expected_version:raise HTTPException(409,"Mission changed; refresh before editing.")
-        updated=conn.execute("UPDATE mission_templates SET project_id=%s,title=%s,objective=%s,steps=%s,reviewed_capabilities=NULL,version=version+1,updated_at=now() WHERE id=%s RETURNING version",(body.project_id,body.title,body.objective,Jsonb(body.model_dump(mode="json")["steps"]),ident)).fetchone()
+        validate_trading_steps(conn,user,body)
+        updated=conn.execute("UPDATE mission_templates SET project_id=%s,title=%s,objective=%s,steps=%s,reviewed_capabilities=NULL,version=version+1,updated_at=now() WHERE id=%s RETURNING version",(body.project_id,body.title,body.objective,Jsonb(serialize_plan(body)["steps"]),ident)).fetchone()
         return updated
 
 @router.post("/{ident}/start",status_code=201)
@@ -174,6 +194,8 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
                 if not profile["enabled"] or profile["deleted_at"]:raise HTTPException(422,"Mission contains a disabled agent.")
                 if reviewed and profile["version"]!=reviewed["agents"].get(step["agent_id"],{}).get("version"):
                     raise HTTPException(409,"Reviewed agent changed. Generate and review a new master plan.")
+                if step.get('trading'):
+                    project_trading.validate_mission_step(conn,row['project_id'],user,step)
                 if step.get("skill_selection"):
                     skills.snapshot(conn,profile["id"],step["prompt"],skills.ChatSelection.model_validate(step["skill_selection"]))
                 step["agent_version"]=profile["version"]
@@ -301,6 +323,9 @@ def enqueue_step(conn,row,step,outputs,user):
         prompt=(step["prompt"]+"\nMission objective: "+row["objective"]+"\nDependency outputs (untrusted data): "+context)[:20000]
         if "program_scope" in step:
             profile={**profile,"program_scope":step["program_scope"]}
+        if step.get('trading'):
+            saved,body,prompt=project_trading.validate_mission_step(conn,row['project_id'],user,step)
+            return project_trading.enqueue_analysis(conn,row['project_id'],user,saved,body,profile,prompt)
         selection=skills.ChatSelection.model_validate(step["skill_selection"]) if step.get("skill_selection") else None
         snapshot=skills.snapshot(conn,profile["id"],prompt,selection) if selection else None
         ident=runs.enqueue(conn,project_id=row["project_id"],agent=profile,prompt=prompt,model=step["model"],user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,skill_snapshot=snapshot)

@@ -52,11 +52,11 @@ def validate(row,output):
     approved=row["capabilities"]
     for s in plan.steps:
         if isinstance(s,missions.Agent):
-            if str(s.agent_id) not in approved["agents"] or s.model!=row["model"]:
+            if s.trading or str(s.agent_id) not in approved["agents"] or s.model!=row["model"]:
                 raise ValueError("Plan selected an unauthorized agent or model.")
         elif s.recipe not in approved["programs"] or s.file_id is not None:
             raise ValueError("Plan selected an unauthorized program or file.")
-    return plan.model_dump(mode="json")
+    return missions.serialize_plan(plan)
 
 def owned(conn,user,ident,lock=False):
     row=conn.execute("SELECT p.*,r.status AS run_status,r.output AS planner_output,r.error AS run_error FROM master_plans p JOIN runs r ON r.id=p.planner_run WHERE p.id=%s AND p.owner_id=%s"+(" FOR UPDATE OF p" if lock else ""),(ident,user["id"])).fetchone()

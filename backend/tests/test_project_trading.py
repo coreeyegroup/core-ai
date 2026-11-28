@@ -51,6 +51,24 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
     assert signed.post(path+'/analyses/'+ident+'/risk',json={'account_id':account,'quantity':'1000','mode':'PAPER','confirmed':True}).status_code==200
     assert not any('/orders' in x[0] for x in calls)
     assert 'fixture-credential' not in signed.get(path).text
+    # The same snapshot can be analyzed using the durable mission scheduler.
+    mission=signed.post(path+'/snapshots/'+cycle+'/mission',json={'title':'Evidence mission','instruments':['EURUSD'],'agent_id':work['agent_id'],'model':work['model'],'objective':'Review evidence'})
+    assert mission.status_code==201,mission.text
+    mid=mission.json()['id']
+    launched=signed.post('/api/v1/missions/'+mid+'/start',json={'version':1,'parallelism':2})
+    assert launched.status_code==201,launched.text
+    from core_ai import missions
+    missions.advance()
+    child=worker.claim()
+    assert child and snapshot_id in child['prompt'] and child['response_schema']['type']=='object'
+    worker.finish(child['id'],'SUCCEEDED',output=json.dumps({'direction':'FLAT'}))
+    missions.advance()
+    detail=signed.get('/api/v1/missions/runs/'+launched.json()['id']).json()
+    assert detail['status']=='SUCCEEDED' and len(detail['history'])==1
+    assert signed.get(path+'/analyses/'+str(child['id'])).json()['candidate']['direction']=='FLAT'
+    db.query("UPDATE project_trading_snapshots SET scan_results=%s::jsonb WHERE id=%s",(json.dumps({'items':[]}),cycle))
+    assert signed.post('/api/v1/missions/'+mid+'/start',json={'version':1}).status_code==409
+    assert len([c for c in calls if c[0].endswith('/signals')])==1
 
 def test_project_gateway_candidate_validation():
     from core_ai.project_trading import Candidate
