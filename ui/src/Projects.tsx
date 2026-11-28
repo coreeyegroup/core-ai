@@ -14,6 +14,7 @@ export const projectDirectory:ProjectLocation={id:'',creating:false};
 
 type Project={
  id:string;name:string;description:string;instructions:string;default_model:string|null;
+ category?:string;trading_enabled?:boolean;
  default_mode:string|null;archived_at:string|null;deleted_at?:string|null;owner_id?:string;member_role?:string;
 };
 type Chat={id:string;title:string;project_id:string|null;pinned:boolean;archived:boolean;updated_at:string};
@@ -55,8 +56,8 @@ export default function Projects({tick,refresh,location,changeLocation,renderTas
  async function create(event:FormEvent<HTMLFormElement>){
   event.preventDefault();setBusy(true);setProblem('');
   try{
-   const body=Object.fromEntries(new FormData(event.currentTarget));
-   const project=await api('projects','POST',body);
+   const fields=Object.fromEntries(new FormData(event.currentTarget));
+   const project=await api('projects','POST',{...fields,trading_enabled:fields.trading_enabled==='on'});
    changeLocation({id:project.id,creating:false});setArchives(false);setTrash(false);refresh();
   }catch(e){setProblem((e as Error).message);}
   finally{setBusy(false);}
@@ -85,6 +86,9 @@ export default function Projects({tick,refresh,location,changeLocation,renderTas
    <form className="form" onSubmit={create}>
     <label>Name<input name="name" required maxLength={120} autoFocus/></label>
     <label>Description<textarea name="description" maxLength={4000} rows={2}/></label>
+    <label>Category<input name="category" maxLength={80} defaultValue="General" placeholder="Research, Web development, Security, Trading…"/></label>
+    <label className="checkbox-label"><input type="checkbox" name="trading_enabled"/>Enable COREI trading integration</label>
+    <p className="panel-note">Optional. You can enable or disable this later without deleting project records.</p>
     <div className="actions"><button className="primary" disabled={busy}>Create project</button><button type="button" onClick={()=>{returnFocus.current=true;changeLocation({id,creating:false});}}>Cancel</button></div>
    </form>
   </section>:<>
@@ -101,7 +105,7 @@ export default function Projects({tick,refresh,location,changeLocation,renderTas
       <button disabled={busy} onClick={()=>void restore(project)}>Restore project</button>
      </div>:<button className="project-card" key={project.id} onClick={()=>{changeLocation({id:project.id,creating:false});setProblem('');}}>
       <Folder size={20} aria-hidden="true"/>
-      <span><b>{project.name}</b>{project.description&&<small>{project.description}</small>}</span>
+      <span><b>{project.name}</b><small>{project.category||'General'}{project.description?' · '+project.description:''}</small></span>
       <ArrowRight size={15} aria-hidden="true"/>
      </button>)}
     </div>
@@ -114,7 +118,10 @@ export default function Projects({tick,refresh,location,changeLocation,renderTas
 
 function ProjectHome({project,tick,refresh,back,onDeleted,renderTasks,renderMissions}:{project:Project;tick:number;refresh:()=>void;back:()=>void;onDeleted:()=>void}&RenderPanels){
  const [deleteOpen,setDeleteOpen]=useState(false);
- const [active,setActive]=useState<typeof sections[number]>('Overview');
+ const [selectedSection,setActive]=useState<typeof sections[number]>('Overview');
+ const tradingEnabled=project.trading_enabled===true;
+ const active=selectedSection==='Trading'&&!tradingEnabled?'Overview':selectedSection;
+ useEffect(()=>{if(selectedSection==='Trading'&&!tradingEnabled)setActive('Overview');},[selectedSection,tradingEnabled]);
  const [taskAgent,setTaskAgent]=useState('');
  const {data:roster}=useResource('projects/'+project.id+'/agents',tick);
  const [fileMode,setFileMode]=useState<'Text sources'|'Files'>('Files');
@@ -135,7 +142,7 @@ function ProjectHome({project,tick,refresh,back,onDeleted,renderTasks,renderMiss
   </nav>
   <header className="page-head project-title">
    <div><h1 tabIndex={-1} ref={heading}>{project.name}</h1>
-   {(project.description||project.archived_at)&&<p>{project.archived_at?'Archived project':project.description}</p>}</div>
+   <p>{project.category||'General'}{project.archived_at?' · Archived project':project.description?' · '+project.description:''}</p></div>
    <div className="actions">
     <button className="primary" disabled={!canChat} onClick={start}><Plus size={15}/>New chat</button>
     <ChatPopover label="Project options" kind="menu" align="end" buttonClass="project-menu-trigger" trigger={<Ellipsis size={18}/>}>
@@ -149,14 +156,14 @@ function ProjectHome({project,tick,refresh,back,onDeleted,renderTasks,renderMiss
    </div>
   </header>
   <nav className="project-sections" aria-label="Project sections">
-   {sections.map(tab=><button key={tab} aria-current={tab===active?'page':undefined} onClick={()=>setActive(tab)}>{tab}</button>)}
+   {sections.filter(tab=>tab!=='Trading'||tradingEnabled).map(tab=><button key={tab} aria-current={tab===active?'page':undefined} onClick={()=>setActive(tab)}>{tab}</button>)}
   </nav>
-  {active==='Overview'&&<section className="box settings-content project-flow"><header>Project workflow</header><p>{project.description||'Define the objective and organize its reusable agents, work and evidence.'}</p><div className="project-flow-grid">{([{tab:'Instructions',title:'1 · Objective',description:project.instructions?'Project instructions configured':'Set the objective and defaults'},{tab:'Agents',title:'2 · Agents & skills',description:(Array.isArray(roster)?roster.length:0)+' accessible assigned agents'},{tab:'Connections',title:'3 · Connections',description:'Project automation and data sources'},{tab:'Trading',title:'Optional · COREI integration',description:'Collect snapshots, analyze and review signals'},{tab:'Tasks',title:'4 · Tasks',description:'Create and inspect project executions'},{tab:'Workflows',title:'5 · Missions',description:'Coordinate agents and dependencies'},{tab:'Sources',title:'6 · Knowledge',description:'Manage source evidence'},{tab:'Artifacts',title:'7 · Results',description:'Inspect and retain deliverables'}] as const).map(x=><button type="button" className="project-card" key={x.tab} onClick={()=>setActive(x.tab)}><span><b>{x.title}</b><small>{x.description}</small></span><ArrowRight size={15}/></button>)}</div></section>}
+  {active==='Overview'&&<section className="box settings-content project-flow"><header>Project workflow</header><p>{project.description||'Define the objective and organize its reusable agents, work and evidence.'}</p><div className="project-flow-grid">{([{tab:'Instructions',title:'1 · Objective',description:project.instructions?'Project instructions configured':'Set the objective and defaults'},{tab:'Agents',title:'2 · Agents & skills',description:(Array.isArray(roster)?roster.length:0)+' accessible assigned agents'},{tab:'Connections',title:'3 · Connections',description:'Project automation and data sources'},{tab:'Trading',title:'Optional · COREI integration',description:'Collect snapshots, analyze and review signals'},{tab:'Tasks',title:'4 · Tasks',description:'Create and inspect project executions'},{tab:'Workflows',title:'5 · Missions',description:'Coordinate agents and dependencies'},{tab:'Sources',title:'6 · Knowledge',description:'Manage source evidence'},{tab:'Artifacts',title:'7 · Results',description:'Inspect and retain deliverables'}] as const).filter(x=>x.tab!=='Trading'||tradingEnabled).map(x=><button type="button" className="project-card" key={x.tab} onClick={()=>setActive(x.tab)}><span><b>{x.title}</b><small>{x.description}</small></span><ArrowRight size={15}/></button>)}</div></section>}
   {active==='Agents'&&<ProjectAgents project={scoped} tick={tick} refresh={refresh} run={id=>{setTaskAgent(id);setActive('Tasks');}} chat={id=>window.dispatchEvent(new CustomEvent('core-ai-project-chat',{detail:{projectId:project.id,agentId:id,model:project.default_model,mode:project.default_mode}}))}/>}
   {active==='Tasks'&&renderTasks(scoped,taskAgent)}
   {active==='Workflows'&&renderMissions(scoped)}
-  {active==='Connections'&&<>{user.role==='ADMIN'?<ProjectConnections id={project.id} tick={tick}/>:<p className="panel-note">Connection credentials are managed by administrators.</p>}<section className="box settings-content"><header>Project data sources</header><p>Use the Trading tab for COREI snapshots and reviewed signal handoff. Other provider snapshots can be saved to this project using the existing external connection workspace.</p><button onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-goto',{detail:{view:'Integrations'}}))}>Manage global connections</button></section></>}
-  {active==='Trading'&&<ProjectTrading project={scoped} tick={tick} refresh={refresh}/>}
+  {active==='Connections'&&<>{user.role==='ADMIN'?<ProjectConnections id={project.id} tick={tick}/>:<p className="panel-note">Connection credentials are managed by administrators.</p>}<section className="box settings-content"><header>Project data sources</header><p>{tradingEnabled?'Use the Trading tab for COREI snapshots and reviewed signal handoff. ':''}Provider snapshots can be saved to this project using the external connection workspace.</p><button onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-goto',{detail:{view:'Integrations'}}))}>Manage global connections</button></section></>}
+  {tradingEnabled&&active==='Trading'&&<ProjectTrading project={scoped} tick={tick} refresh={refresh}/>}
   {active==='Chats'&&<ProjectChats project={project} tick={tick} refresh={refresh} start={start} canChat={canChat}/>}
   {active==='Sources'&&<>
    <div className="toolbar-line">{(['Text sources','Files'] as const).map(mode=><button key={mode} aria-pressed={mode===fileMode} onClick={()=>setFileMode(mode)}>{mode}</button>)}</div>
@@ -250,7 +257,7 @@ function ProjectSettings({project,tick,refresh,readOnly,instructions=false,canAr
   try{
    await api('projects/'+project.id+(instructions?'/instructions':''),'PUT',instructions?{
     instructions:fields.instructions,default_model:fields.default_model||null,default_mode:fields.default_mode||null,
-   }:{name:fields.name,description:fields.description});
+   }:{name:fields.name,description:fields.description,category:fields.category,trading_enabled:fields.trading_enabled==='on'});
    refresh();setSaved(true);
   }catch(e){setProblem((e as Error).message);}
   finally{setBusy(false);}
@@ -274,6 +281,9 @@ function ProjectSettings({project,tick,refresh,readOnly,instructions=false,canAr
    </>:<>
     <label>Name<input name="name" required maxLength={120} defaultValue={project.name} disabled={readOnly}/></label>
     <label>Description<textarea name="description" rows={3} maxLength={4000} defaultValue={project.description} disabled={readOnly}/></label>
+    <label>Category<input name="category" maxLength={80} defaultValue={project.category||'General'} disabled={readOnly} placeholder="Research, Web development, Security, Trading…"/></label>
+    <label className="checkbox-label"><input type="checkbox" name="trading_enabled" defaultChecked={project.trading_enabled===true} disabled={readOnly}/>Enable COREI trading integration</label>
+    <p className="panel-note">Trading is independent of category. Disabling hides the workspace and blocks its API; saved data and credentials are retained. Existing tasks and upstream signals are not cancelled.</p>
    </>}
    {problem&&<div className="error" role="alert">{problem}</div>}
    {saved&&<p role="status">Saved.</p>}

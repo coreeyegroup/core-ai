@@ -127,9 +127,15 @@ def instant(value):
         return dt
     except ValueError:raise HTTPException(502,'COREI returned an incompatible timestamp.') from None
 
+def require_trading_project(conn,project_id,user,write=False):
+    project=access.project(conn,user,project_id,write)
+    if not project['trading_enabled']:
+        raise HTTPException(409,'Enable Trading in Project settings before using the COREI integration.')
+    return project
+
 def require_connection(conn,project_id,user,*,expected_id=None,expected_version=None):
     access.admin(user)
-    access.project(conn,user,project_id,True)
+    require_trading_project(conn,project_id,user,True)
     row=conn.execute("""SELECT c.* FROM project_corei_connections p JOIN external_api_connections c ON c.id=p.connection_id
                         WHERE p.project_id=%s""",(project_id,)).fetchone()
     if not row or row['paused'] or row['provider']!='corei_gateway' or row['endpoint']!=PRESET or row['auth']!='bearer' or row['method']!='GET' or not row['secret']:
@@ -170,13 +176,13 @@ def gateway(project_id,user,operation,body=None,*,job=None,limit=50,offset=0,exp
     return data,row['id'],row['version']
 
 def cycle(conn,project_id,ident,user,write=False,lock=False):
-    access.project(conn,user,project_id,write)
+    require_trading_project(conn,project_id,user,write)
     row=conn.execute('SELECT * FROM project_trading_snapshots WHERE id=%s AND project_id=%s'+(' FOR UPDATE' if lock else ''),(ident,project_id)).fetchone()
     if not row:raise HTTPException(404,'Snapshot not found.')
     return row
 
 def analysis_row(conn,project_id,ident,user,write=False,lock=False):
-    access.project(conn,user,project_id,write)
+    require_trading_project(conn,project_id,user,write)
     row=conn.execute("""SELECT a.*,r.status,r.output,r.error,r.model,r.agent_id,r.agent_version,r.finished_at,s.snapshot,s.connection_id,
                 s.connection_version,s.max_age_seconds,s.max_quote_age_seconds,s.project_id
                 FROM project_trading_analyses a JOIN runs r ON r.id=a.run_id
@@ -216,7 +222,7 @@ def candidate_for(row):
 @router.get('')
 def overview(project_id:uuid.UUID,user=Depends(auth.session),offset:int=Query(0,ge=0,le=1000000),limit:int=Query(25,ge=1,le=100)):
     with db.connect() as conn:
-        access.project(conn,user,project_id)
+        require_trading_project(conn,project_id,user)
         linked=conn.execute("""SELECT c.id,c.name,c.provider,c.version,c.paused,c.secret IS NOT NULL AS has_secret
             FROM project_corei_connections p JOIN external_api_connections c ON c.id=p.connection_id WHERE p.project_id=%s""",(project_id,)).fetchone()
         rows=conn.execute("""SELECT id,created_at,source_id,snapshot->>'snapshot_id' AS upstream_id,
@@ -229,7 +235,7 @@ def overview(project_id:uuid.UUID,user=Depends(auth.session),offset:int=Query(0,
 def link(project_id:uuid.UUID,body:Connection,user=Depends(auth.session)):
     access.admin(user)
     with db.connect() as conn:
-        access.project(conn,user,project_id,True)
+        require_trading_project(conn,project_id,user,True)
         row=conn.execute('SELECT * FROM external_api_connections WHERE id=%s',(body.connection_id,)).fetchone()
         if not row or row['provider']!='corei_gateway' or row['endpoint']!=PRESET or row['auth']!='bearer' or row['method']!='GET' or not row['secret'] or row['paused']:
             raise HTTPException(422,'Choose an active COREI Integration Gateway credential.')

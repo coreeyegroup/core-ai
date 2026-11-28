@@ -567,6 +567,8 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   await navigate('Projects');
   const directory=()=>document.querySelector('.view:not([hidden]) .project-page');
   await act(async()=>{button(document.querySelector('.explorer-projects'),'First Research Project').click();await wait();});
+  assert.ok(!Array.from(directory().querySelectorAll('.project-sections button')).some(b=>b.textContent==='Trading'));
+  assert.ok(!directory().textContent.includes('Optional · COREI integration'));
   await act(async()=>{button(directory(),'Agents').click();await wait();});
   const assign=directory().querySelector('.project-agent-grid').previousElementSibling;
   assert.ok(assign.matches('form'));

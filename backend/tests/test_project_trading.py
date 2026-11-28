@@ -25,6 +25,7 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
         raise AssertionError(path)
     monkeypatch.setattr(external,'send',send)
     p=work['project_id'];path='/api/v1/projects/'+p+'/trading'
+    assert signed.put('/api/v1/projects/'+p,json={'name':'Research','trading_enabled':True}).status_code==200
     c=signed.post('/api/v1/external-connections',json={'name':'COREI','provider':'corei_gateway','endpoint':'https://corei-os-mini.coreeye.in/api/v1/automation/capabilities','method':'GET','auth':'bearer','secret':'fixture-credential'})
     assert c.status_code==201,c.text
     conn=c.json()['id']

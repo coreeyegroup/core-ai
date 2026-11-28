@@ -17,6 +17,8 @@ class ProjectEdit(BaseModel):
     instructions:str=Field(default='',max_length=8000)
     default_model:str|None=Field(default=None,min_length=1,max_length=120,pattern=r'^[A-Za-z0-9_.:/-]+$')
     default_mode:ResponseMode|None=None
+    category:str|None=Field(default=None,max_length=80)
+    trading_enabled:bool|None=None
 
 @router.put('/projects/{ident}')
 def edit_project(ident:uuid.UUID,body:ProjectEdit,user=Depends(auth.session)):
@@ -26,11 +28,13 @@ def edit_project(ident:uuid.UUID,body:ProjectEdit,user=Depends(auth.session)):
             UPDATE projects SET name=%s,description=%s,
                 instructions=CASE WHEN %s THEN %s ELSE instructions END,
                 default_model=CASE WHEN %s THEN %s ELSE default_model END,
-                default_mode=CASE WHEN %s THEN %s ELSE default_mode END,updated_at=now()
+                default_mode=CASE WHEN %s THEN %s ELSE default_mode END,
+                category=coalesce(%s,category),trading_enabled=coalesce(%s,trading_enabled),updated_at=now()
             WHERE id=%s
         ''',(body.name,body.description,'instructions' in body.model_fields_set,body.instructions,'default_model' in body.model_fields_set,
-             body.default_model,'default_mode' in body.model_fields_set,body.default_mode,ident))
-        db.event('project.updated',user['id'],{'project_id':str(ident)},conn=conn)
+             body.default_model,'default_mode' in body.model_fields_set,body.default_mode,
+             (body.category.strip() or 'General') if body.category is not None else None,body.trading_enabled,ident))
+        db.event('project.updated',user['id'],{'project_id':str(ident),**({'category':body.category.strip() or 'General'} if body.category is not None else {}),**({'trading_enabled':body.trading_enabled} if body.trading_enabled is not None else {})},conn=conn)
     return {'ok':True}
 
 class ProjectInstructions(BaseModel):

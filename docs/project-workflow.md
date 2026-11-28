@@ -12,3 +12,9 @@ Open Projects, select an existing project, and use its own Instructions, Agents,
 ## Acceptance on your Ubuntu instance
 
 After CI passes, deploy the same commit to application and lab manager using the existing integration installer. Migrations 026 and 027 are additive. Verify project assignment, task project/agent preselection, filtered task history, mission scoping and retained existing resources. For trading, use a paper-scoped COREI credential, test capabilities, collect a small current snapshot, queue analysis using an available model, inspect output and provenance, and only with operator approval submit an eligible candidate for risk assessment. No order is placed by this integration. Real gateway and model availability must be confirmed in your environment.
+
+## Optional project capabilities
+
+New projects default to General with no Trading tab. Set a free-text category (e.g. Research, Web development, Security or Trading) independently of the optional COREI trading capability in creation or Project settings. Migration 028 preserves trading access for projects with a linked gateway or saved trading snapshots; all other projects can opt in explicitly. Existing clients that omit the new fields when editing retain the previous values. All project-native Trading endpoints check the capability as well as existing access rules. Disabling it preserves historical records and does not cancel existing tasks or upstream signals. Re-enable to inspect history. This switch is not a broker kill switch, and an in-flight request may finish. No order execution is added.
+
+Acceptance: create a general project and a trading-enabled project, switch between them, verify that only the latter shows Trading, verify the setting persists, and verify direct Trading API requests are blocked while disabled. Test archived/read-only access and retain all prior project resources. For the actual gateway use paper-scoped credentials and operator-reviewed handoff only.

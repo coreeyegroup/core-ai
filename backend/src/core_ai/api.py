@@ -130,6 +130,8 @@ class Project(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default='', max_length=4000)
     instructions: str = Field(default='',max_length=8000)
+    category: str = Field(default='General',max_length=80)
+    trading_enabled: bool = False
 
 @app.get('/api/v1/projects')
 def projects(user: User, deleted: bool = False):
@@ -139,9 +141,10 @@ def projects(user: User, deleted: bool = False):
 
 @app.post('/api/v1/projects', status_code=201)
 def create_project(body: Project, user: User):
+    access.writer(user)
     ident = uuid.uuid4()
     with db.connect() as conn:
-        conn.execute('INSERT INTO projects(id,name,description,owner_id,instructions) VALUES (%s,%s,%s,%s,%s)', (ident, body.name, body.description,user['id'],body.instructions))
+        conn.execute('INSERT INTO projects(id,name,description,owner_id,instructions,category,trading_enabled) VALUES (%s,%s,%s,%s,%s,%s,%s)', (ident, body.name, body.description,user['id'],body.instructions,body.category.strip() or 'General',body.trading_enabled))
         conn.execute("INSERT INTO project_members VALUES (%s,%s,'OWNER')",(ident,user['id']))
         db.event('project.created', user['id'], {'id': str(ident), 'name': body.name}, conn=conn)
     return {'id': ident}

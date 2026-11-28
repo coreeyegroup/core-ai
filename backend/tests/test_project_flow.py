@@ -47,3 +47,22 @@ def test_create_agent_inside_project_is_atomic(signed,work):
     assert response.status_code==201,response.text
     rows=signed.get('/api/v1/projects/'+work['project_id']+'/agents').json()
     assert rows[0]['id']==response.json()['id'] and rows[0]['project_role']=='Risk'
+
+
+def test_optional_project_capability(signed,work):
+    p=work['project_id']; path='/api/v1/projects/'+p
+    def state():return next(x for x in signed.get('/api/v1/projects').json() if x['id']==p)
+    assert state()['category']=='General' and state()['trading_enabled'] is False
+    assert signed.get(path+'/trading').status_code==409
+    assert signed.get(path+'/trading/catalog/capabilities').status_code==409
+    assert signed.put(path+'/trading/connection',json={'connection_id':str(__import__('uuid').uuid4())}).status_code==409
+    assert signed.put(path,json={'name':'Research','category':'Web development','trading_enabled':True}).status_code==200
+    assert state()['category']=='Web development' and state()['trading_enabled'] is True
+    assert signed.get(path+'/trading').status_code==200
+    assert signed.put(path,json={'name':'Updated'}).status_code==200
+    assert state()['category']=='Web development' and state()['trading_enabled'] is True
+    assert signed.put(path,json={'name':'Updated','trading_enabled':False}).status_code==200
+    assert signed.get(path+'/trading').status_code==409
+    other=signed.post('/api/v1/projects',json={'name':'Trading research','category':'Trading','trading_enabled':True}).json()['id']
+    assert signed.get('/api/v1/projects/'+other+'/trading').status_code==200
+    assert state()['trading_enabled'] is False
