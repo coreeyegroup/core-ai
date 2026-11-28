@@ -306,7 +306,8 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
   try{
    const r=await api(editing?'task-manager/'+editing.id+'/configuration':'runs',editing?'PUT':'POST',body);
    setId(r.id);setEditing(null);setRetryOf('');
-   (form.elements.namedItem('prompt') as HTMLTextAreaElement).value='';
+   for(const name of ['prompt','task_title','task_tags','task_notes']){const field=form.elements.namedItem(name) as HTMLInputElement|null;if(field)field.value='';}
+   (form.elements.namedItem('task_priority') as HTMLSelectElement).value='1';
    setTaskPrompt('');
    setErr('');refresh();
   }catch(e){setErr((e as Error).message);}
@@ -382,7 +383,7 @@ function Tasks({tick,refresh,go,researchOnly=false,setup}:{tick:number;refresh:(
     {detail.output&&<button onClick={()=>download(detail.output,'core-ai-'+id+'.md')}>Download result</button>}
    </div></header>
    <div className="meta">Agent v{detail.agent_version} · {detail.model} · {detail.id}</div>
-   <TaskMetadata key={detail.id+':'+(detail.task_revision??1)} detail={detail} readonly={readonly} refresh={refresh} onClose={()=>setId('')}/>
+   <TaskMetadata key={detail.id} detail={detail} readonly={readonly} refresh={refresh} onClose={()=>setId('')}/>
    <details><summary>Execution configuration</summary><dl className="detail-grid"><dt>Project</dt><dd>{detail.project_id}</dd><dt>Agent</dt><dd>{detail.agent_id} · v{detail.agent_version}</dd><dt>Mode</dt><dd>{detail.runtime_mode}</dd><dt>Model</dt><dd>{detail.model}</dd><dt>Limits</dt><dd>{detail.timeout_seconds}s · {detail.context_tokens} context · {detail.max_output_tokens} output</dd><dt>Tools</dt><dd>{detail.tools?.join(', ')||'None'}</dd><dt>Program scope</dt><dd>{detail.program_scope?.join(', ')||'None'}</dd><dt>Retry of</dt><dd>{detail.retry_of||'—'}</dd></dl></details>
    <SkillVersions versions={detail.skill_versions}/>
    <p>{detail.prompt}</p><ErrorNote error={detail.error||''}/>

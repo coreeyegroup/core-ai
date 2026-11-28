@@ -89,16 +89,17 @@ export default function TaskDirectory({tick,selected,onSelect,projects,agents,mo
 export function TaskMetadata({detail,readonly,refresh,onClose}:{detail:Row;readonly:boolean;refresh:()=>void;onClose:()=>void}){
  const [title,setTitle]=useState(detail.task_title||''),[priority,setPriority]=useState(detail.task_priority??1),[tags,setTags]=useState((detail.task_tags||[]).join(', ')),[notes,setNotes]=useState(detail.task_notes||'');
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
- const [editing,setEditing]=useState(false);
+ const [editing,setEditing]=useState(false),[revision,setRevision]=useState(detail.task_revision??1);
+ function toggleEditor(){if(editing){setEditing(false);return;}setTitle(detail.task_title||'');setPriority(detail.task_priority??1);setTags((detail.task_tags||[]).join(', '));setNotes(detail.task_notes||'');setRevision(detail.task_revision??1);setEditing(true);}
  async function submit(e:FormEvent){e.preventDefault();setBusy(true);setError('');
-  try{await api('task-manager/'+detail.id,'PATCH',{title,priority,tags:tags.split(',').map(t=>t.trim()).filter(Boolean),notes,revision:detail.task_revision??1});setEditing(false);refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}
+  try{await api('task-manager/'+detail.id,'PATCH',{title,priority,tags:tags.split(',').map(t=>t.trim()).filter(Boolean),notes,revision});setEditing(false);refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}
  }
  async function action(name:'delete'|'archive'|'restore'){
   if(!window.confirm(name==='delete'?'Move this task to recoverable Trash? Its output and history will be retained.':name+' this task?'))return;
   setBusy(true);setError('');try{await api('task-manager/'+detail.id+(name==='delete'?'':'/'+name),name==='delete'?'DELETE':'POST',name==='delete'?undefined:{});onClose();refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}
  }
  return <div className="task-metadata settings-content">
-  <div className="actions"><strong>{detail.task_title||'Untitled task'}</strong><small>{priorityNames[detail.task_priority??1]} priority{detail.task_archived_at?' · Archived':''}{detail.task_deleted_at?' · Trash':''}</small>{!readonly&&!detail.task_deleted_at&&<button type="button" disabled={busy} onClick={()=>setEditing(v=>!v)}>{editing?'Close editor':'Edit details'}</button>}
+  <div className="actions"><strong>{detail.task_title||'Untitled task'}</strong><small>{priorityNames[detail.task_priority??1]} priority{detail.task_archived_at?' · Archived':''}{detail.task_deleted_at?' · Trash':''}</small>{!readonly&&!detail.task_deleted_at&&<button type="button" disabled={busy} onClick={toggleEditor}>{editing?'Close editor':'Edit details'}</button>}
    {!readonly&&terminal(detail)&&<>{!detail.task_deleted_at&&!detail.task_archived_at&&<button type="button" disabled={busy} onClick={()=>void action('archive')}>Archive</button>}{!detail.task_deleted_at&&<button type="button" disabled={busy} onClick={()=>void action('delete')}>Delete task</button>}{(detail.task_deleted_at||detail.task_archived_at)&&<button type="button" disabled={busy} onClick={()=>void action('restore')}>Restore task</button>}</>}
   </div>
   {detail.task_tags?.length>0&&<p>Tags: {detail.task_tags.join(', ')}</p>}{detail.task_notes&&<p>{detail.task_notes}</p>}

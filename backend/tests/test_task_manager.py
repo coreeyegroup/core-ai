@@ -52,3 +52,34 @@ def test_understand_anything_requires_git_in_image():
     build=package_runtime.RECIPES['understand-anything']['build']
     assert 'apt-get install' in build and 'git' in build
     assert build.index('git --version')<build.index('pnpm --filter @understand-anything/core test')
+
+def test_queue_capacity_policy_and_archive(signed,work):
+    policy=signed.get('/api/v1/execution-policy').json()
+    policy.update(queue_capacity=25,workspace_queue_reserve=4)
+    assert signed.put('/api/v1/execution-policy',json=policy).status_code==200
+    ids=[]
+    for _ in range(25):
+        response=signed.post('/api/v1/runs',json=work)
+        assert response.status_code==201,response.text
+        ids.append(response.json()['id'])
+    assert signed.post('/api/v1/runs',json=work).status_code==409
+    ident=ids[0]
+    assert signed.post('/api/v1/runs/'+ident+'/cancel').status_code==200
+    path='/api/v1/task-manager/'+ident
+    assert signed.post(path+'/archive').status_code==200
+    assert signed.get('/api/v1/task-manager?scope=archive').json()['total']==1
+    assert signed.get('/api/v1/task-manager').json()['total']==24
+    assert signed.post(path+'/restore').status_code==200
+    assert signed.get('/api/v1/task-manager').json()['total']==25
+
+def test_new_attempt_preserves_original(signed,work):
+    original=signed.post('/api/v1/runs',json=work).json()['id']
+    worker.claim();worker.finish(original,'SUCCEEDED',output='Original evidence')
+    response=signed.post('/api/v1/runs',json={**work,'prompt':'Revised work','retry_of':original,'metadata':{'title':'Second attempt','priority':2,'tags':['review'],'notes':'Follow-up'}})
+    assert response.status_code==201,response.text
+    new_id=response.json()['id']
+    d=signed.get('/api/v1/runs/'+new_id).json()
+    assert d['retry_of']==original and d['task_title']=='Second attempt'
+    assert signed.get('/api/v1/task-manager?tag=review&priority=2').json()['total']==1
+    assert signed.get('/api/v1/runs/'+original).json()['output']=='Original evidence'
+    assert signed.post('/api/v1/runs',json={**work,'retry_of':new_id}).status_code==409

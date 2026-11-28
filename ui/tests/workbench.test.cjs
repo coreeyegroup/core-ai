@@ -32,6 +32,14 @@ test('custom workbench navigates, splits and opens every implemented module',asy
    excluded:[],changes:{added:['macro-event-analysis/SKILL.md'],removed:[],changed:[]}
   };
  let conversationCount=0,agentCount=0;const writes=[],connectionWrites=[],researchWrites=[],assignmentWrites=[];const fetchOld=global.fetch;global.fetch=async(path,options={})=>{fetched.push(path);const key=path.replace('/api/v1/','');let result=responses[key==='models?catalog=true'?'models':key]??{};
+  if(key.startsWith('task-manager?')){
+   const q=new URLSearchParams(key.slice(key.indexOf('?')+1)),scope=q.get('scope'),offset=Number(q.get('offset')),limit=Number(q.get('limit'));
+   const matches=responses.runs.filter(r=>scope==='trash'?!!r.task_deleted_at:scope==='archive'?!!r.task_archived_at&&!r.task_deleted_at:!r.task_archived_at&&!r.task_deleted_at)
+    .filter(r=>!q.get('q')||(r.task_title||r.prompt||'').toLowerCase().includes(q.get('q').toLowerCase()))
+    .filter(r=>!q.get('status')||r.status===q.get('status'))
+    .filter(r=>q.get('kind')!=='research'||!!r.research);
+   result={items:matches.slice(offset,offset+limit),total:matches.length,counts:Object.fromEntries([...new Set(matches.map(r=>r.status))].map(s=>[s,matches.filter(r=>r.status===s).length])),offset,limit};
+  }
   if(options.method==='POST'&&key==='programs/jobs'){
    const payload=JSON.parse(options.body);assert.ok(payload.request_id);delete payload.request_id;
    assert.deepEqual(payload,{recipe:'position-sizing',values:[10000,.01,100,95,0,0],extension:null,file_data:null});
@@ -103,7 +111,7 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   }
   if(options.method==='POST'&&key==='runs'&&!JSON.parse(options.body).research){
    const body=JSON.parse(options.body),id='guided-task';
-   responses['runs/'+id]={...body,id,status:'QUEUED',agent_version:1,events:[]};
+   responses['runs/'+id]={...body,id,status:'QUEUED',agent_version:1,task_workspace:true,task_title:body.metadata?.title||'',task_priority:body.metadata?.priority??1,task_revision:1,events:[]};
    responses.runs=[responses['runs/'+id],...responses.runs];
    result={id};
   }
@@ -536,6 +544,17 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   assert.equal(responses['runs/guided-task'].project_id,'first-research-project');
   assert.equal(responses['runs/guided-task'].agent_id,'guided-agent');
   assert.match(task().querySelector('.result').textContent,/Task result.*QUEUED/);
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,220));});
+  const taskDirectory=task().querySelector('.task-directory');
+  assert.ok(taskDirectory);
+  assert.match(taskDirectory.textContent,/1 matching tasks/);
+  assert.match(taskDirectory.querySelector('tbody').textContent,/QUEUED/);
+  await act(async()=>{input(taskDirectory.querySelector('input[type=search]'),'no matching task');await new Promise(resolve=>setTimeout(resolve,220));});
+  assert.match(taskDirectory.textContent,/No matching tasks/);
+  await act(async()=>{button(taskDirectory,'Reset filters').click();await new Promise(resolve=>setTimeout(resolve,220));});
+  assert.match(taskDirectory.textContent,/1 matching tasks/);
+  assert.ok(button(task(),'Edit configuration'));
+  assert.ok(button(task(),'Duplicate task'));
   await navigate('Projects');
   const directory=()=>document.querySelector('.view:not([hidden]) .project-page');
   await act(async()=>{button(document.querySelector('.explorer-projects'),'First Research Project').click();await wait();});
