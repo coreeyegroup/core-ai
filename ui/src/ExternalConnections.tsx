@@ -14,6 +14,7 @@ const providers = {
  zerodha: {label:'Zerodha · Kite Connect', endpoint:'https://api.kite.trade/user/profile', method:'GET', auth:'kite', hint:'Use your Kite app API key and current session access token. Add multiple market or account requests to this connection.'},
  angelone: {label:'Angel One · SmartAPI', endpoint:'https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getProfile', method:'GET', auth:'angel', hint:'Use your SmartAPI app API key and current JWT. Configure the workstation network settings before testing.'},
  mt5: {label:'MT5 EA · HTTPS bridge', endpoint:'', method:'GET', auth:'bearer', hint:'Enter the public HTTPS JSON endpoint and token of your EA bridge. The bridge must already be running.'},
+ corei_gateway: {label:'COREI Integration Gateway', endpoint:'https://corei-os-mini.coreeye.in/api/v1/automation/capabilities',method:'GET',auth:'bearer',hint:'Use a dedicated Integration Gateway API key issued in COREI. Link it in a project Trading tab. The legacy research preset stays separate.'},
  corei: {label:'Corei OS Mini', endpoint:'https://corei-os-mini.coreeye.in/api/research/v1/capabilities', method:'GET', auth:'bearer', hint:'Use the dedicated market research credential. Test capabilities first. For bars, use /api/research/v1/bars with account_id, symbol, timeframe and limit.'},
 } as const;
 

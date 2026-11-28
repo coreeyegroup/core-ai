@@ -55,8 +55,9 @@ PROVIDERS = {
                  'angel', 'GET'),
     'mt5': ('MT5 EA HTTPS bridge', '', r'/[^/].*', 'bearer', 'GET'),
     'corei': ('Corei OS Mini · Market data', '', r'/api/research/v1/(?:capabilities|bars)', 'bearer', 'GET'),
+    'corei_gateway': ('COREI Integration Gateway', 'corei-os-mini.coreeye.in', r'/api/v1/automation/capabilities', 'bearer', 'GET'),
 }
-Provider = Literal['http', 'n8n', 'instagram', 'facebook', 'whatsapp', 'twelvedata', 'upstox', 'zerodha', 'angelone', 'mt5', 'corei']
+Provider = Literal['http', 'n8n', 'instagram', 'facebook', 'whatsapp', 'twelvedata', 'upstox', 'zerodha', 'angelone', 'mt5', 'corei', 'corei_gateway']
 Authentication = Literal['none', 'bearer', 'header', 'basic', 'apikey', 'kite', 'angel']
 PUBLIC_COLUMNS = '''id,name,provider,endpoint,method,auth,header_name,paused,version,created_at,
                     secret IS NOT NULL AS has_secret,upstox_app IS NOT NULL AS has_upstox_app,last_started_at,requests'''

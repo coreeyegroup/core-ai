@@ -313,6 +313,8 @@ def configure_task(ident:uuid.UUID,body:Run,user:User):
     return {'id':ident}
 
 app.include_router(task_manager.router)
+from . import project_trading
+app.include_router(project_trading.router)
 
 @app.get('/api/v1/runs/{ident}')
 def run_detail(ident: uuid.UUID, user: User):
