@@ -134,7 +134,7 @@ def require_connection(conn,project_id,user,*,expected_id=None,expected_version=
                         WHERE p.project_id=%s""",(project_id,)).fetchone()
     if not row or row['paused'] or row['provider']!='corei_gateway' or row['endpoint']!=PRESET or row['auth']!='bearer' or row['method']!='GET' or not row['secret']:
         raise HTTPException(409,'Link an active COREI Integration Gateway connection first.')
-    if expected_id is not None and row['id']!=expected_id or expected_version is not None and row['version']!=expected_version:
+    if expected_version is not None and (expected_id is None or row['id']!=expected_id or row['version']!=expected_version):
         raise HTTPException(409,'The linked credential changed. Collect a new snapshot before continuing.')
     return row
 
@@ -324,6 +324,8 @@ Objective: """+body.objective+"\nSchema: "+compact(Candidate.model_json_schema()
         snap=skills.snapshot(conn,agent['id'],body.objective,body.skill_selection)
         run=runs.enqueue(conn,project_id=project_id,agent=agent,prompt=prompt,model=body.model,user_id=user['id'],skill_snapshot=snap,
             timeout_seconds=body.timeout_seconds or execution_policy.get(conn).task_seconds,max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens)
+        if agent['runtime_mode']=='analysis':
+            conn.execute('UPDATE runs SET response_schema=%s WHERE id=%s',(Jsonb(Candidate.model_json_schema()),run))
         task_manager.apply_metadata(conn,run,task_manager.Metadata(title='COREI analysis · '+body.instrument,tags=['trading','corei']))
         conn.execute('INSERT INTO project_trading_analyses(run_id,snapshot_id,instrument) VALUES (%s,%s,%s)',(run,ident,body.instrument))
     return {'id':run}

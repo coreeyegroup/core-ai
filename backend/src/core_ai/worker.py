@@ -135,7 +135,7 @@ If the supplied sources do not support a claim, state that limitation. Do not cl
     with httpx.Client(timeout=execution_policy.timeout(min(policy.model_read_seconds,run['timeout_seconds'])), trust_env=False, follow_redirects=False) as client:
         with client.stream('POST', cfg['endpoint']+'/api/chat', json={
             'model':run['model'], 'messages':[{'role':'system','content':system},{'role':'user','content':run['prompt']}],
-            'stream':True, 'options':{'num_predict':run['max_output_tokens'],'num_ctx':run['context_tokens']}, 'keep_alive':'5m'
+            'stream':True, **({'format':run['response_schema']} if run.get('response_schema') else {}), 'options':{'num_predict':run['max_output_tokens'],'num_ctx':run['context_tokens']}, 'keep_alive':'5m'
         }) as response:
             response.raise_for_status()
             for line in response.iter_lines():

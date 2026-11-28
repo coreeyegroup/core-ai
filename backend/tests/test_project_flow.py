@@ -41,3 +41,9 @@ def test_project_research_instructions_are_snapshotted(signed,work):
     assert row['project_instructions']=='Use verified project evidence only.'
     signed.put('/api/v1/projects/'+p+'/instructions',json={'instructions':'Changed later.'})
     assert signed.get('/api/v1/runs/'+ident).json()['project_instructions']=='Use verified project evidence only.'
+
+def test_create_agent_inside_project_is_atomic(signed,work):
+    response=signed.post('/api/v1/agents',json={'name':'Risk specialist','instructions':'Review risk','project_id':work['project_id'],'project_role':'Risk'})
+    assert response.status_code==201,response.text
+    rows=signed.get('/api/v1/projects/'+work['project_id']+'/agents').json()
+    assert rows[0]['id']==response.json()['id'] and rows[0]['project_role']=='Risk'

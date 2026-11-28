@@ -21,3 +21,6 @@ CREATE TABLE project_trading_analyses (
  submitted_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX project_trading_analyses_snapshot ON project_trading_analyses(snapshot_id);
+
+-- Only the server-owned trading candidate schema is attached; generic task APIs cannot set it.
+ALTER TABLE runs ADD COLUMN response_schema jsonb;

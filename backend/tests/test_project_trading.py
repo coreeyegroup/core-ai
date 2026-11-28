@@ -37,7 +37,7 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
     assert analysis.status_code==201,analysis.text
     ident=analysis.json()['id']
     row=worker.claim();assert row['id']==__import__('uuid').UUID(ident)
-    assert snapshot_id in row['prompt']
+    assert snapshot_id in row['prompt'] and row['response_schema']['type']=='object'
     worker.finish(row['id'],'SUCCEEDED',output=json.dumps({'direction':'LONG','entry':'1.1','stop_loss':'1.09','targets':['1.12'],'entry_condition':'Breakout confirmation','invalidation':'Below stop','valid_minutes':5,'strategy_ref':'fixture','evidence':['fixture evidence']}))
     review=signed.get(path+'/analyses/'+ident).json()
     assert review['candidate']['direction']=='LONG' and review['digest']
@@ -45,6 +45,8 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
     result=signed.post(path+'/analyses/'+ident+'/submit',json={'account_id':account,'digest':review['digest'],'confirmed':True})
     assert result.status_code==200,result.text
     assert result.json()['signal']['id']==signal_id
+    assert signed.post(path+'/analyses/'+ident+'/submit',json={'account_id':account,'digest':review['digest'],'confirmed':True}).json()['duplicate']
+    assert len([c for c in calls if c[0].endswith('/signals')])==1
     assert signed.post(path+'/analyses/'+ident+'/risk',json={'account_id':account,'quantity':'1000','mode':'PAPER','confirmed':True}).status_code==200
     assert not any('/orders' in x[0] for x in calls)
     assert 'fixture-credential' not in signed.get(path).text

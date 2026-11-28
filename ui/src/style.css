@@ -401,3 +401,5 @@
 @container(max-width:520px){.task-filters .task-search{grid-column:1/-1}.task-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 .project-flow-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:6px}.project-sections{flex-wrap:wrap}.project-flow-grid .project-card{min-width:0;text-align:left}.project-agent-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,2fr);gap:8px}.project-agent-list{max-height:60vh;overflow:auto}.project-agent-list button{width:100%;text-align:left}.project-agent-list .record[aria-current=true]{border-color:var(--accent)}@media(max-width:800px){.project-agent-grid{grid-template-columns:1fr}}
+
+.project-trading{display:grid;gap:8px;min-width:0}.project-trading pre{max-height:22rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--meta-size)}.project-trading fieldset{min-width:0}.project-trading .actions{flex-wrap:wrap}.project-flow-grid .project-card small{white-space:normal}
