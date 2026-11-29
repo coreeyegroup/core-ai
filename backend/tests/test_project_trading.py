@@ -79,3 +79,22 @@ def test_project_gateway_candidate_validation():
     import pytest
     with pytest.raises(ValueError):Candidate.model_validate({'direction':'LONG','entry':'1.1','stop_loss':'1.2','targets':['1.3'],'entry_condition':'test','invalidation':'test','valid_minutes':5})
     assert Candidate.model_validate({'direction':'FLAT'}).direction=='FLAT'
+
+def test_snapshot_upstream_size_rejection_is_actionable(signed,work,monkeypatch):
+    monkeypatch.setenv(external.key_storage.ENV_KEY,base64.b64encode(b'fixture key'*16).decode())
+    def reject(url,method,headers,credential,body,*,probe=False):
+        assert url.path.endswith('/market-data/snapshot')
+        raise external.UpstreamError('upstream_rejected',413)
+    monkeypatch.setattr(external,'send',reject)
+    p=work['project_id'];path='/api/v1/projects/'+p+'/trading'
+    assert signed.put('/api/v1/projects/'+p,json={'name':'Research','trading_enabled':True}).status_code==200
+    c=signed.post('/api/v1/external-connections',json={'name':'COREI','provider':'corei_gateway','endpoint':'https://corei-os-mini.coreeye.in/api/v1/automation/capabilities','method':'GET','auth':'bearer','secret':'fixture-credential'})
+    assert c.status_code==201,c.text
+    assert signed.put(path+'/connection',json={'connection_id':c.json()['id']}).status_code==200
+    response=signed.post(path+'/snapshots',json={'instruments':['EURUSD'],'timeframes':['H1'],'candles':10})
+    assert response.status_code==413,response.text
+    assert 'snapshot size' in response.json()['detail'].lower()
+    assert 'fixture-credential' not in response.text
+    assert signed.get(path).json()['total']==0
+    activity=db.query('SELECT outcome,upstream_status FROM external_api_activity WHERE connection_id=%s ORDER BY id DESC LIMIT 1',(c.json()['id'],),one=True)
+    assert activity=={'outcome':'upstream_rejected','upstream_status':413}

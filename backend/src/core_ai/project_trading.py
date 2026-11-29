@@ -190,6 +190,8 @@ def gateway(project_id,user,operation,body=None,*,job=None,limit=50,offset=0,exp
             conn.execute('INSERT INTO external_api_activity(connection_id,occasion,outcome,upstream_status,elapsed_ms) VALUES (%s,%s,%s,%s,%s)',
                 (row['id'],'run',outcome,status,int((time.monotonic()-start)*1000)))
         db.event('corei.'+operation,user['id'],{'project_id':str(project_id),'connection_id':str(row['id']),'outcome':outcome,'upstream_status':status},conn=conn)
+    if operation=='snapshot' and outcome=='upstream_rejected' and status==413:
+        raise HTTPException(413,'COREI rejected the snapshot size (upstream HTTP 413). Increase the snapshot size limit within the allowed range, or collect fewer instruments, timeframes or candles per request. No snapshot was saved.')
     if outcome!='ok':raise HTTPException(502,'COREI request did not complete ('+outcome+(f', HTTP {status}' if status else '')+'). Check COREI permissions, health and upstream history before retrying.')
     if not isinstance(data,dict):raise HTTPException(502,'COREI returned an incompatible response.')
     return data,row['id'],row['version']
