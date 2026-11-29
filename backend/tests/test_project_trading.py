@@ -26,6 +26,9 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
     monkeypatch.setattr(external,'send',send)
     p=work['project_id'];path='/api/v1/projects/'+p+'/trading'
     assert signed.put('/api/v1/projects/'+p,json={'name':'Research','trading_enabled':True}).status_code==200
+    preset=signed.post('/api/v1/agent-teams/trading-preset',json={'project_id':p,'model':work['model']})
+    assert preset.status_code==201,preset.text
+    signal_agent=next(a['id'] for a in preset.json()['agents'] if a['step']=='signal')
     c=signed.post('/api/v1/external-connections',json={'name':'COREI','provider':'corei_gateway','endpoint':'https://corei-os-mini.coreeye.in/api/v1/automation/capabilities','method':'GET','auth':'bearer','secret':'fixture-credential'})
     assert c.status_code==201,c.text
     conn=c.json()['id']
@@ -34,10 +37,11 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
     assert snap.status_code==201,snap.text
     cycle=snap.json()['id']
     assert signed.get(path+'/snapshots/'+cycle).json()['snapshot']['snapshot_id']==snapshot_id
-    analysis=signed.post(path+'/snapshots/'+cycle+'/analyze',json={'instrument':'EURUSD','agent_id':work['agent_id'],'model':work['model'],'objective':'Test evidence'})
+    analysis=signed.post(path+'/snapshots/'+cycle+'/analyze',json={'instrument':'EURUSD','agent_id':signal_agent,'model':work['model'],'objective':'Test evidence'})
     assert analysis.status_code==201,analysis.text
     ident=analysis.json()['id']
     row=worker.claim();assert row['id']==__import__('uuid').UUID(ident)
+    assert str(row['agent_id'])==signal_agent
     assert snapshot_id in row['prompt'] and row['response_schema']['type']=='object'
     worker.finish(row['id'],'SUCCEEDED',output=json.dumps({'direction':'LONG','entry':'1.1','stop_loss':'1.09','targets':['1.12'],'entry_condition':'Breakout confirmation','invalidation':'Below stop','valid_minutes':5,'strategy_ref':'fixture','evidence':['fixture evidence']}))
     review=signed.get(path+'/analyses/'+ident).json()
@@ -52,7 +56,7 @@ def test_project_trading_snapshot_analysis_review_and_risk(signed,work,monkeypat
     assert not any('/orders' in x[0] for x in calls)
     assert 'fixture-credential' not in signed.get(path).text
     # The same snapshot can be analyzed using the durable mission scheduler.
-    mission=signed.post(path+'/snapshots/'+cycle+'/mission',json={'title':'Evidence mission','instruments':['EURUSD'],'agent_id':work['agent_id'],'model':work['model'],'objective':'Review evidence'})
+    mission=signed.post(path+'/snapshots/'+cycle+'/mission',json={'title':'Evidence mission','instruments':['EURUSD'],'agent_id':signal_agent,'model':work['model'],'objective':'Review evidence'})
     assert mission.status_code==201,mission.text
     mid=mission.json()['id']
     launched=signed.post('/api/v1/missions/'+mid+'/start',json={'version':1,'parallelism':2})

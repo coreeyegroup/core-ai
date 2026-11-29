@@ -33,6 +33,12 @@ test('custom workbench navigates, splits and opens every implemented module',asy
    excluded:[],changes:{added:['macro-event-analysis/SKILL.md'],removed:[],changed:[]}
   };
  let conversationCount=0,agentCount=0;const writes=[],connectionWrites=[],researchWrites=[],assignmentWrites=[];const fetchOld=global.fetch;global.fetch=async(path,options={})=>{fetched.push(path);const key=path.replace('/api/v1/','');let result=responses[key==='models?catalog=true'?'models':key]??{};
+  if(key==='agent-teams/trading-preset'&&options.method==='POST'){
+   assert.deepEqual(JSON.parse(options.body),{project_id:'trading-project',model:'test:latest'});
+   const profiles=responses[key].agents.map(a=>({id:'preset-'+a.id,name:a.name,project_role:a.role,enabled:true,version:1,runtime_mode:'analysis',tools:[]}));
+   responses['projects/trading-project/agents']=profiles;
+   result={mission_id:'preset-mission',agents:profiles,version:1};
+  }
   if(key==='projects/first-research-project/agents/agent'&&options.method==='PUT'){
    const body=JSON.parse(options.body);
    assert.equal(body.role,'Technical analysis');
@@ -570,6 +576,7 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   assert.ok(!Array.from(directory().querySelectorAll('.project-sections button')).some(b=>b.textContent==='Trading'));
   assert.ok(!directory().textContent.includes('Optional · COREI integration'));
   await act(async()=>{button(directory(),'Agents').click();await wait();});
+  assert.ok(!directory().textContent.includes('install nine-agent team'));
   const assign=directory().querySelector('.project-agent-grid').previousElementSibling;
   assert.ok(assign.matches('form'));
   await act(async()=>{change(assign.querySelector('select'),'agent');input(assign.querySelector('input'),'Technical analysis');});
@@ -593,6 +600,26 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   assert.match(directory().textContent,/Project restored to Active projects/);
   await act(async()=>{button(directory(),'Active projects').click();});
   assert.match(directory().querySelector('.project-card').textContent,/First Research Project/);
+  responses.projects.push({id:'trading-project',name:'Trading Project',description:'',trading_enabled:true,created_at:new Date().toISOString()});
+  responses['projects/trading-project/agents']=[];
+  responses['agent-teams/trading-preset']={title:'COREI Institutional Market Research',objective:'Review supplied evidence',project_instructions:'Verify evidence',agents:Array.from({length:9},(_,i)=>({id:'step-'+i,name:i===5?'COREI Signal Generation Agent':'Specialist '+i,role:'Research',instructions:'Validate',prompt:'Review',depends_on:[]}))};
+  await act(async()=>{button(document,'Refresh').click();await wait();});
+  await act(async()=>{[...directory().querySelectorAll('.project-card')].find(b=>b.textContent.includes('Trading Project')).click();await wait();});
+  await act(async()=>{button(directory(),'Agents').click();await wait();});
+  const team=[...directory().querySelectorAll('details')].find(d=>d.querySelector('summary')?.textContent.includes('install nine-agent team'));
+  assert.ok(team);
+  await act(async()=>{team.open=true;team.dispatchEvent(new dom.window.Event('toggle'));await wait();});
+  assert.match(team.textContent,/9 agents/);
+  assert.match(team.textContent,/COREI Signal Generation Agent/);
+  assert.ok(button(team,'Install COREI trading team').disabled);
+  await act(async()=>{change(team.querySelector('select'),'test:latest');});
+  const priorRuns=responses.runs.length;
+  dom.window.confirm=()=>true;
+  await act(async()=>{submit(team);await wait();});
+  assert.match(team.textContent,/9 agents and a research mission saved/);
+  assert.equal(responses.runs.length,priorRuns);
+  assert.ok(button(team,'Install COREI trading team').disabled);
+  assert.match(directory().querySelector('.project-agent-grid').textContent,/COREI Signal Generation Agent/);
 
   await navigate('Tools');
   assert.equal(new URL(window.location.href).searchParams.get('view'),'Tools');
