@@ -41,3 +41,46 @@ def test_team_invalid_collection_rolls_back(signed,work):
         {"id":"second","name":"Second","instructions":"Review","model":work["model"],"prompt":"Review","collections":[{"id":str(uuid.uuid4()),"commit":"a"*40}]}]}
     assert signed.post("/api/v1/agent-teams",json=body).status_code==409
     assert db.query("SELECT count(*) AS n FROM agents",one=True)["n"]==before
+
+
+def test_trading_preset_creates_nine_agents_and_reviewable_mission(signed,work):
+    p=work["project_id"]
+    path="/api/v1/agent-teams/trading-preset"
+    body={"project_id":p,"model":work["model"]}
+    assert signed.post(path,json=body).status_code==409
+    assert signed.put("/api/v1/projects/"+p,json={"name":"Trading","trading_enabled":True}).status_code==200
+    preview=signed.get(path)
+    assert preview.status_code==200,preview.text
+    assert len(preview.json()["agents"])==9
+    r=signed.post(path,json=body)
+    assert r.status_code==201,r.text
+    result=r.json()
+    assert len(result["agents"])==9
+    assert signed.post(path,json=body).json()==result
+    roster=signed.get("/api/v1/projects/"+p+"/agents").json()
+    assert len(roster)==9
+    assert {a["name"] for a in roster}=={a["name"] for a in preview.json()["agents"]}
+    assert all(a["runtime_mode"]=="analysis" and not a["tools"] for a in roster)
+    assert all(a["project_role"] for a in roster)
+    assert db.query("SELECT count(*) AS n FROM runs",one=True)["n"]==0
+    mission=signed.get("/api/v1/missions?project_id="+p).json()["templates"][0]
+    assert mission["id"]==result["mission_id"]
+    assert len(mission["steps"])==9
+    assert mission["steps"][-1]["id"]=="master"
+    assert "review" in mission["steps"][-1]["depends_on"]
+    assert not any(s.get("trading") for s in mission["steps"])
+    project=next(x for x in signed.get("/api/v1/projects").json() if x["id"]==p)
+    assert "COREI-OS-MINI" in project["instructions"]
+
+def test_trading_preset_preserves_instructions_and_rejects_duplicate_profiles(signed,work):
+    p=work["project_id"];path="/api/v1/agent-teams/trading-preset"
+    assert signed.put("/api/v1/projects/"+p,json={"name":"Trading","trading_enabled":True,"instructions":"Existing custom rules"}).status_code==200
+    body={"project_id":p,"model":work["model"]}
+    existing=signed.post("/api/v1/agents",json={"name":"COREI Signal Generation Agent","instructions":"Existing profile","project_id":p})
+    assert existing.status_code==201
+    assert signed.post(path,json=body).status_code==409
+    assert len(signed.get("/api/v1/projects/"+p+"/agents").json())==1
+    other=signed.post("/api/v1/projects",json={"name":"Second","trading_enabled":True,"instructions":"Keep my rules"}).json()["id"]
+    assert signed.post(path,json={**body,"project_id":other}).status_code==201
+    project=next(x for x in signed.get("/api/v1/projects").json() if x["id"]==other)
+    assert project["instructions"]=="Keep my rules"
