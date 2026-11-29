@@ -54,7 +54,7 @@ export default function AgentTeamBuilder({projects,models,programs,visible,onSav
        {i>0&&<fieldset><legend>Use outputs from earlier tasks</legend>{members.slice(0,i).map(prev=><label className="checkbox-label" key={prev.id}><input type="checkbox" checked={m.depends_on.includes(prev.id)} onChange={e=>edit(i,{depends_on:toggle(m.depends_on,prev.id,e.target.checked)})}/>{prev.name||prev.id}</label>)}</fieldset>}
       </section>;
     })}
-    <div className="actions"><button type="button" disabled={members.length>=8} onClick={()=>{let n=members.length+1;while(members.some(m=>m.id==='step-'+n))n++;setMembers(old=>[...old,blank('step-'+n)]);setSaved(null);}}>Add agent and task</button><button type="submit" className="primary" disabled={busy||!!saved}>{busy?'Saving…':'Create team and save mission'}</button></div>
+    <div className="actions"><button type="button" disabled={members.length>=20} onClick={()=>{let n=members.length+1;while(members.some(m=>m.id==='step-'+n))n++;setMembers(old=>[...old,blank('step-'+n)]);setSaved(null);}}>Add agent and task</button><button type="submit" className="primary" disabled={busy||!!saved}>{busy?'Saving…':'Create team and save mission'}</button></div>
    </fieldset>
   </form>
   {saved&&<p role="status">Saved {saved.agents.length} agents and mission {saved.mission_id}. Select the mission below and launch it explicitly. No task has been queued.</p>}

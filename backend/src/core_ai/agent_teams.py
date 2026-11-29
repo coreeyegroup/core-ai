@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter,Depends,HTTPException
 from pydantic import Field,model_validator
 from psycopg.types.json import Jsonb
-from . import access,auth,db,missions,skills,models,agent_runtime,capability_policy,program_gateway
+from . import access,auth,db,missions,skills,models,agent_runtime,capability_policy,program_gateway,trading_team
 
 router=APIRouter(prefix="/api/v1/agent-teams")
 
@@ -28,7 +28,7 @@ class Team(missions.Strict):
     project_id:uuid.UUID
     title:str=Field(min_length=1,max_length=120)
     objective:str=Field(min_length=1,max_length=4000)
-    agents:list[Member]=Field(min_length=1,max_length=8)
+    agents:list[Member]=Field(min_length=1,max_length=20)
     @model_validator(mode="after")
     def validate_members(self):
         known=set()
@@ -61,12 +61,35 @@ def existing(conn,user,body,digest):
         raise HTTPException(409,"Request ID already used. Review and use a new ID.")
     return {"mission_id":body.request_id,"agents":cap["team_agents"],"version":1}
 
+class TradingPreset(missions.Strict):
+    project_id:uuid.UUID
+    model:str=Field(pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")
+
+@router.get("/trading-preset")
+def trading_preview(user=Depends(auth.session)):
+    return trading_team.preview()
+
+@router.post("/trading-preset",status_code=201)
+def create_trading_preset(body:TradingPreset,user=Depends(auth.session)):
+    if not models.supports_generation({"name":body.model}):
+        raise HTTPException(422,"Choose a generation model.")
+    team=Team.model_validate({
+        "request_id":uuid.uuid5(body.project_id,"corei-trading-team"),
+        "project_id":body.project_id,"title":trading_team.TITLE,"objective":trading_team.OBJECTIVE,
+        "agents":trading_team.members(body.model)})
+    return create_team(team,user,trading_preset=True)
+
 @router.post("",status_code=201)
 def create(body:Team,user=Depends(auth.session)):
+    return create_team(body,user)
+
+def create_team(body,user,*,trading_preset=False):
     access.writer(user)
     digest=fingerprint(body)
     with db.connect() as conn:
-        access.project(conn,user,body.project_id,True)
+        project=access.project(conn,user,body.project_id,True)
+        if trading_preset and not project["trading_enabled"]:
+            raise HTTPException(409,"Enable Trading in Project settings first.")
         prior=existing(conn,user,body,digest)
         if prior:return prior
     requested=set()
@@ -79,8 +102,20 @@ def create(body:Team,user=Depends(auth.session)):
     with db.connect() as conn:
         access.project(conn,user,body.project_id,True)
         conn.execute("SELECT pg_advisory_xact_lock(187875445)")
+        if trading_preset:
+            conn.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE",(body.project_id,))
+            project=access.project(conn,user,body.project_id,True)
+            if not project["trading_enabled"]:raise HTTPException(409,"Enable Trading in Project settings first.")
         prior=existing(conn,user,body,digest)
         if prior:return prior
+        if trading_preset:
+            names={m.name.strip().casefold() for m in body.agents}
+            assigned=conn.execute("""SELECT a.name FROM project_agents p JOIN agents a ON a.id=p.agent_id
+                WHERE p.project_id=%s AND a.deleted_at IS NULL""",(body.project_id,)).fetchall()
+            if any(row["name"].strip().casefold() in names for row in assigned):
+                raise HTTPException(409,"Matching COREI agents already exist in this project. Review or reuse them; no duplicates were created.")
+            conn.execute("UPDATE projects SET instructions=%s,updated_at=now() WHERE id=%s AND instructions=''",
+                         (trading_team.PROJECT_INSTRUCTIONS,body.project_id))
         if conn.execute("SELECT count(*) AS n FROM mission_templates WHERE owner_id=%s",(user["id"],)).fetchone()["n"]>=100:raise HTTPException(409,"Mission template limit reached.")
         if conn.execute("SELECT count(*) AS n FROM agents WHERE owner_id=%s AND deleted_at IS NULL",(user["id"],)).fetchone()["n"]+len(body.agents)>200:raise HTTPException(409,"Agent limit reached.")
         created=[];steps=[];versions={}
@@ -91,7 +126,7 @@ def create(body:Team,user=Depends(auth.session)):
             ident=uuid.uuid4()
             conn.execute("INSERT INTO agents(id,name,instructions,enabled,owner_id,runtime_mode,tools,program_scope) VALUES (%s,%s,%s,true,%s,%s,%s,%s)",
                 (ident,member.name.strip(),member.instructions,user["id"],"tools" if member.tools else "analysis",Jsonb(member.tools),Jsonb(member.program_scope)))
-            conn.execute("INSERT INTO project_agents(project_id,agent_id,project_role,assigned_by) VALUES (%s,%s,%s,%s)",(body.project_id,ident,member.id,user["id"]))
+            conn.execute("INSERT INTO project_agents(project_id,agent_id,project_role,assigned_by) VALUES (%s,%s,%s,%s)",(body.project_id,ident,trading_team.ROLES[member.id] if trading_preset else member.id,user["id"]))
             for collection in member.collections:
                 conn.execute("INSERT INTO agent_skill_collections(agent_id,collection_id) VALUES (%s,%s)",(ident,collection.id))
             # Check the requested effective skill selection before saving any records.
