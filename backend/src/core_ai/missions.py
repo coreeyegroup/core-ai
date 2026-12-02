@@ -247,7 +247,7 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
                     raise HTTPException(409,"Reviewed program changed. Generate and review a new master plan.")
                 step["pin"]={"commit":pin["commit"],"image":pin["image"]}
             else:
-                profile=access.agent(conn,user,uuid.UUID(step["agent_id"]))
+                profile=access.agent_for_project(conn,user,uuid.UUID(step["agent_id"]),row["project_id"])
                 if not profile["enabled"] or profile["deleted_at"]:raise HTTPException(422,"Mission contains a disabled agent.")
                 if reviewed and profile["version"]!=reviewed["agents"].get(step["agent_id"],{}).get("version"):
                     raise HTTPException(409,"Reviewed agent changed. Generate and review a new master plan.")
@@ -387,7 +387,7 @@ def advance_one(conn,row):
         request_id=uuid.uuid5(row["id"],f'{step["id"]}:{len(attempts)}')
         ident=program_jobs.insert(conn,user,payload,request_id,row["project_id"],step["pin"],retry_of=retry_of)
     else:
-        profile=access.agent(conn,user,uuid.UUID(step["agent_id"]))
+        profile=access.agent_for_project(conn,user,uuid.UUID(step["agent_id"]),row["project_id"])
         if not profile["enabled"] or profile["deleted_at"] or profile["version"]!=step["agent_version"]:
             raise ValueError("Agent changed or disabled after approval; review a new mission version.")
         context=json.dumps({k:({"status":"SKIPPED"} if v["value"] is SKIPPED else

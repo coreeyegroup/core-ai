@@ -530,6 +530,7 @@ class ChatSelection(BaseModel):
 
 
 class ChatPreview(BaseModel):
+    project_id: uuid.UUID | None = None
     agent_id: uuid.UUID | None = None
     prompt: str = Field(default='', max_length=16000)
 
@@ -615,8 +616,12 @@ def change_agent_skill(agent_id: uuid.UUID, collection_id: uuid.UUID, commit: st
 @router.post('/chat/preview')
 def chat_preview(body: ChatPreview, user: User):
     with db.connect() as conn:
-        if body.agent_id and not access.agent(conn, user, body.agent_id)['enabled']:
-            raise HTTPException(422, 'Choose an enabled agent profile.')
+        if body.project_id:
+            access.project(conn,user,body.project_id)
+        if body.agent_id:
+            profile=access.agent_for_project(conn,user,body.agent_id,body.project_id)
+            if not profile['enabled'] or profile['deleted_at']:
+                raise HTTPException(422,'Choose an enabled agent profile.')
         available = candidates(conn, body.agent_id)
         try:
             automatic = select(available, body.prompt)

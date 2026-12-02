@@ -93,7 +93,10 @@ def project_check(conn,project_id,user):
 def create(conn,user_id,body, title=None, forked_from=None):
     user=conn.execute('SELECT id,role FROM users WHERE id=%s',(user_id,)).fetchone()
     project_check(conn,body.project_id,user)
-    if body.agent_id:access.agent(conn,user,body.agent_id)
+    if body.agent_id:
+        profile=access.agent_for_project(conn,user,body.agent_id,body.project_id)
+        if not profile['enabled'] or profile['deleted_at']:
+            raise HTTPException(422,'Choose an enabled agent profile.')
     ident=uuid.uuid4()
     conn.execute('''INSERT INTO conversations(id,user_id,title,model,mode,instructions,project_id,temperature,max_tokens,forked_from)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',

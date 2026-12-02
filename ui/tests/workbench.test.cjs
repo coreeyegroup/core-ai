@@ -31,7 +31,7 @@ test('custom workbench navigates, splits and opens every implemented module',asy
    skills:[{name:'macro-event-analysis',description:'Explain macro events',path:'macro-event-analysis/SKILL.md',references:[]}],
    excluded:[],changes:{added:['macro-event-analysis/SKILL.md'],removed:[],changed:[]}
   };
- let conversationCount=0,agentCount=0;const writes=[],connectionWrites=[],researchWrites=[],assignmentWrites=[];const fetchOld=global.fetch;global.fetch=async(path,options={})=>{fetched.push(path);const key=path.replace('/api/v1/','');let result=responses[key==='models?catalog=true'?'models':key]??{};
+ let conversationCount=0,agentCount=0;const writes=[],connectionWrites=[],researchWrites=[],assignmentWrites=[];const fetchOld=global.fetch;global.fetch=async(path,options={})=>{fetched.push(path);const key=path.replace('/api/v1/','');let result=responses[key==='models?catalog=true'?'models':key.startsWith('agents?project_id=')?'agents':key]??{};
   if(options.method==='POST'&&key==='programs/jobs'){
    const payload=JSON.parse(options.body);assert.ok(payload.request_id);delete payload.request_id;
    assert.deepEqual(payload,{recipe:'position-sizing',values:[10000,.01,100,95,0,0],extension:null,file_data:null});

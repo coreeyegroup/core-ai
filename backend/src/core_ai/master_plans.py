@@ -35,10 +35,10 @@ def programs(ids):
     if set(result)!=set(ids):raise HTTPException(422,"Select qualified programs that do not require a file input. File programs remain available in manual missions.")
     return result
 
-def agent_capabilities(conn,user,ids):
+def agent_capabilities(conn,user,ids,project_id):
     result={}
     for ident in ids:
-        a=access.agent(conn,user,uuid.UUID(str(ident)))
+        a=access.agent_for_project(conn,user,uuid.UUID(str(ident)),project_id)
         if not a["enabled"] or a["deleted_at"]:raise HTTPException(409,"Selected agent is no longer enabled.")
         result[str(ident)]={"version":a["version"],"name":a["name"],"runtime_mode":a["runtime_mode"],"tools":a["tools"],"program_scope":a["program_scope"]}
     return result
@@ -112,9 +112,9 @@ def submit(body:Submit,user=Depends(auth.session)):
         if previous:return previous
         conn.execute("SELECT pg_advisory_xact_lock(187875444)")
         if conn.execute("SELECT count(*) AS n FROM master_plans WHERE owner_id=%s",(user["id"],)).fetchone()["n"]>=100:raise HTTPException(409,"Master plan history limit reached.")
-        planner=access.agent(conn,user,body.planner_agent_id)
+        planner=access.agent_for_project(conn,user,body.planner_agent_id,body.project_id)
         if not planner["enabled"] or planner["deleted_at"]:raise HTTPException(422,"Choose an enabled planner agent.")
-        capabilities={"agents":agent_capabilities(conn,user,body.agent_ids),"programs":pinned}
+        capabilities={"agents":agent_capabilities(conn,user,body.agent_ids,body.project_id),"programs":pinned}
         instructions=("You are a mission planner. Produce a single JSON object with title and steps, no prose. "
             "Steps are ordered, IDs lowercase with hyphens, dependencies must refer to earlier steps. "
             "Agent step: id, kind=agent, agent_id, model, prompt, depends_on. If later steps read its fields, "
@@ -160,7 +160,7 @@ def approve(ident:uuid.UUID,body:Approval,user=Depends(auth.session)):
         if reviewed["state"] not in ("REVIEW_REQUIRED","APPROVED") or reviewed["digest"]!=body.digest:raise HTTPException(409,"Plan changed; review again.")
         if row["mission_id"]:return {"mission_id":row["mission_id"]}
         caps=row["capabilities"]
-        if current!=caps["programs"] or agent_capabilities(conn,user,caps["agents"])!=caps["agents"]:
+        if current!=caps["programs"] or agent_capabilities(conn,user,caps["agents"],row["project_id"])!=caps["agents"]:
             raise HTTPException(409,"Selected capabilities changed; generate and review a new plan.")
         if conn.execute("SELECT count(*) AS n FROM mission_templates WHERE owner_id=%s",(user["id"],)).fetchone()["n"]>=100:raise HTTPException(409,"Mission template limit reached.")
         plan=reviewed["plan"]
@@ -177,6 +177,6 @@ def check_planner(run):
         user=conn.execute("SELECT id,role FROM users WHERE id=%s AND enabled",(run["requested_by"],)).fetchone()
         if not user:raise ValueError("Planner owner disabled.")
         access.project(conn,user,run["project_id"],True)
-        agent=access.agent(conn,user,run["agent_id"])
+        agent=access.agent_for_project(conn,user,run["agent_id"],run["project_id"])
         if not agent["enabled"] or agent["deleted_at"] or agent["version"]!=run["agent_version"]:
             raise ValueError("Planner profile changed after submission.")

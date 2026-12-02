@@ -112,8 +112,11 @@ def actor(conn, run):
                  (run['project_id'], user['id']))
     access.project(conn, user, run['project_id'], True)
     conn.execute('SELECT id FROM agents WHERE id=%s FOR SHARE', (run['agent_id'],))
-    if not access.agent(conn, user, run['agent_id'])['enabled']:
-        raise HTTPException(409, 'The agent is disabled.')
+    profile=access.agent_for_project(conn,user,run['agent_id'],run['project_id'])
+    if not profile['enabled'] or profile['deleted_at']:
+        raise HTTPException(409,'The agent is disabled.')
+    if user['role']!='ADMIN' and profile['owner_id']!=user['id'] and profile['version']!=run['agent_version']:
+        raise HTTPException(409,'The shared agent version changed. Review and resubmit.')
     return user
 
 

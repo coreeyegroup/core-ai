@@ -140,8 +140,8 @@ function Agents({tick,refresh,go,handoff,openSkills,openTask,openChat,projectId,
  function open(agent:AgentRecord|null,editing=true,tab:'profile'|'collections'='profile'){
   if ((dirty || collectionsDirty) && !window.confirm('Discard unsaved changes to this agent?')) return false;
   setSelected(agent);
-  setProfile(agent?{name:agent.name,instructions:agent.instructions,enabled:agent.enabled,runtime_mode:agent.runtime_mode||'analysis',tools:agent.tools||[],program_scope:agent.program_scope??['*']}:initialProfile);
-  setSection(editing?tab:null);setErr('');setNotice('');setDirty(false);setCollectionsDirty(false);
+  setProfile(agent?{name:agent.name,instructions:agent.instructions||'',enabled:agent.enabled,runtime_mode:agent.runtime_mode||'analysis',tools:agent.tools||[],program_scope:agent.program_scope??['*']}:initialProfile);
+  setSection(editing?(agent?.editable===false?'run':tab):null);setErr('');setNotice('');setDirty(false);setCollectionsDirty(false);
   if (editing) window.requestAnimationFrame(()=>heading.current?.focus());
   return true;
  }
@@ -209,7 +209,7 @@ function Agents({tick,refresh,go,handoff,openSkills,openTask,openChat,projectId,
       <button type="button" className={selected.deleted_at?'':'catalog-danger'} disabled={busy} onClick={()=>void changeAgentStatus()}>{selected.deleted_at?'Restore agent':'Delete agent'}</button>
      </div>}
     </header>
-    {!selected?.deleted_at&&<nav className="skill-steps catalog-nav" aria-label="Agent setup">
+    {!selected?.deleted_at&&selected?.editable!==false&&<nav className="skill-steps catalog-nav" aria-label="Agent setup">
      <button type="button" aria-current={section==='profile'?'step':undefined} onClick={()=>setSection('profile')}>1. Profile</button>
      <button type="button" aria-current={section==='collections'?'step':undefined} disabled={!selected||busy} onClick={()=>setSection('collections')}>2. Attach skills</button>
      <button type="button" aria-current={section==='run'?'step':undefined} disabled={!selected?.enabled||busy} onClick={()=>setSection('run')}>3. Run agent</button>

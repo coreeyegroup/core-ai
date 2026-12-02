@@ -138,7 +138,7 @@ def site_import(original,caddyfile=CADDY,site=SITE):
 def route_text(source,host):
     return MARKER+(source/'deploy/workstation.Caddyfile').read_text().replace('DOMAIN',domain(host),1)
 
-def install_route(source,host):
+def install_route(source,host,*,maintenance=False):
     original=CADDY.read_text()
     old=SITE.read_text() if SITE.exists() else None
     if old is not None and not old.startswith('# Managed by CORE-AI'):
@@ -149,7 +149,10 @@ def install_route(source,host):
             if re.search(r'(?m)^\s*'+re.escape(host)+r'(?:\s|\{)',f.read_text()):
                 raise ValueError('Domain already configured outside the managed CORE-AI site.')
     SITE.parent.mkdir(parents=True,exist_ok=True)
-    SITE.write_text(route_text(source,host))
+    rendered=route_text(source,host)
+    if maintenance:
+        rendered=MARKER+domain(host)+' {\n  header Cache-Control no-store\n  respond "CORE-AI maintenance in progress" 503\n}\n'
+    SITE.write_text(rendered)
     CADDY.write_text(site_import(original))
     try:
         run('caddy','validate','--config',str(CADDY),'--adapter','caddyfile')
@@ -403,13 +406,17 @@ def deploy(release,source,args):
     for p,body in saved.items():
         if body:
             (archive/p.name).write_bytes(body)
+    verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
     try:
+        if oldsite:
+            install_route(source,host,maintenance=True)
         for i,p in enumerate(units):
             p.write_text(service_text(release,worker=i==1))
         run('systemctl','daemon-reload')
-        restart_after=datetime.datetime.now(datetime.timezone.utc).isoformat()
-        run('systemctl','restart','core-ai-api','core-ai-worker')
+        run('systemctl','restart','core-ai-api')
         wait_ready(revision)
+        restart_after=datetime.datetime.now(datetime.timezone.utc).isoformat()
+        run('systemctl','restart','core-ai-worker')
         # Worker heartbeat proves queue service startup rather than only HTTP startup.
         for n in range(20):
             run('systemctl','is-active','--quiet','core-ai-worker')
@@ -491,8 +498,13 @@ def main():
         elif action=='verify-backup':
             verify_backup(source)
         elif action=='publish':
-            wait_ready(release_revision(release))
-            install_route(source,load_env()['CORE_AI_ORIGIN'].removeprefix('https://'))
+            revision=release_revision(release)
+            wait_ready(revision)
+            cfg=load_env()
+            from urllib.parse import urlsplit
+            verify_migration_ledger(release,urlsplit(cfg['CORE_AI_DATABASE_URL']).password)
+            verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
+            install_route(source,cfg['CORE_AI_ORIGIN'].removeprefix('https://'))
             print('Caddy route validated and reloaded. Verify public HTTPS with ./core-ai doctor.')
         elif action=='test-model':
             backend_python(release,"from core_ai import models; import httpx; c=models.config(); r=httpx.post(c['endpoint']+'/api/generate',json={'model':c['model'],'prompt':'Reply with OK.','stream':False,'options':{'num_predict':32}},timeout=180,trust_env=False); r.raise_for_status(); x=r.json(); assert not x.get('error') and (x.get('response') or x.get('thinking')); print('PASS: model generation from native CORE-AI backend')")

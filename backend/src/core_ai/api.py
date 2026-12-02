@@ -183,13 +183,17 @@ def agents(user: User, include_deleted: bool = False, project_id: uuid.UUID | No
     with db.connect() as conn:
         if project_id is not None:
             access.project(conn,user,project_id)
-        return conn.execute("""SELECT a.*,
+        rows=conn.execute("""SELECT a.*,
              (a.owner_id=%s OR %s='ADMIN') AS editable
              FROM agents a LEFT JOIN project_agent_grants g ON g.agent_id=a.id AND g.project_id=%s
              WHERE ((a.owner_id=%s OR %s='ADMIN') AND (%s OR a.deleted_at IS NULL))
                 OR (g.agent_version=a.version AND a.enabled AND a.deleted_at IS NULL)
              ORDER BY a.created_at,a.id""",
              (user['id'],user['role'],project_id,user['id'],user['role'],include_deleted)).fetchall()
+    shared_fields={'id','name','version','enabled','runtime_mode','editable'}
+    return [row if row['editable'] else {**{key:row[key] for key in shared_fields},
+            'can_run_programs':'program.run' in row['tools']} for row in rows]
+
 
 class AgentGrant(BaseModel):
     version: int = Field(ge=1)
@@ -321,8 +325,12 @@ def runs(user: User, project_id: uuid.UUID | None = None, before: uuid.UUID | No
         if project_id is not None:
             access.project(conn,user,project_id)
         if before is not None:
-            anchor=conn.execute('SELECT project_id,requested_by FROM runs WHERE id=%s',(before,)).fetchone()
-            if not anchor or anchor['project_id'] is None or (project_id is not None and anchor['project_id']!=project_id):
+            anchor=conn.execute("""SELECT project_id,requested_by,EXISTS (
+                SELECT 1 FROM research_workflows w WHERE w.run_id=runs.id) AS private_research
+                FROM runs WHERE id=%s""",(before,)).fetchone()
+            if (not anchor or anchor['project_id'] is None
+                    or (project_id is not None and anchor['project_id']!=project_id)
+                    or (anchor['private_research'] and user['role']!='ADMIN' and anchor['requested_by']!=user['id'])):
                 raise HTTPException(404,'Task page is unavailable.')
             access.project(conn,user,anchor['project_id'])
     return db.query('''SELECT r.id,r.project_id,p.name AS project,r.agent_id,a.name AS agent,r.model,r.status,
@@ -373,7 +381,13 @@ def run_detail(ident: uuid.UUID, user: User):
         if not row or row['project_id'] is None or row['agent_id'] is None:
             raise HTTPException(404, 'Task not found.')
         access.project(conn,user,row['project_id'])
-        row.pop('claim_token', None)
+        for key in ('claim_token','workspace_request_id','workspace_request_digest'):
+            row.pop(key,None)
+        if user['role']!='ADMIN':
+            current=conn.execute('SELECT owner_id FROM agents WHERE id=%s',(row['agent_id'],)).fetchone()
+            if not current or current['owner_id']!=user['id']:
+                for key in ('instructions','skill_context','tools','program_scope'):
+                    row.pop(key,None)
         row['research'] = conn.execute("SELECT * FROM research_workflows WHERE run_id=%s", (ident,)).fetchone()
         if row['research'] and row['requested_by'] != user['id'] and user['role'] != 'ADMIN':
             raise HTTPException(404, 'Task not found.')

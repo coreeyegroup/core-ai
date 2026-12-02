@@ -23,3 +23,17 @@ def test_refuse_unmanaged_route_before_write(tmp_path):
     with patch.object(module,'CADDY',caddy),patch.object(module,'SITE',site):
         with pytest.raises(ValueError):module.install_route(tmp_path,'ai.example.com')
     assert site.read_text()=='unmanaged\n' and caddy.read_text()=='original\n'
+
+
+def test_maintenance_route_gates_public_requests(tmp_path):
+    root=tmp_path/'source'
+    (root/'deploy').mkdir(parents=True)
+    (root/'deploy/workstation.Caddyfile').write_text('DOMAIN {\n reverse_proxy 127.0.0.1:18787\n}\n')
+    caddy=tmp_path/'Caddyfile'
+    caddy.write_text('')
+    site=tmp_path/'sites/core-ai.caddy'
+    with patch.object(module,'CADDY',caddy),patch.object(module,'SITE',site),patch.object(module,'run'):
+        module.install_route(root,'ai.example.com',maintenance=True)
+        assert '503' in site.read_text() and 'reverse_proxy' not in site.read_text()
+        module.install_route(root,'ai.example.com')
+        assert 'reverse_proxy' in site.read_text()
