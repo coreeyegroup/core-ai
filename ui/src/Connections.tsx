@@ -26,6 +26,7 @@ type PolicyLimit=typeof policyFields[number][0];
 type ModelPolicy={enabled?:boolean}&Partial<Record<PolicyLimit,number>>;
 type Usage={model:string;requests:number;recent_requests:number;pending:number;succeeded:number;failed:number;cancelled:number;measured_input_tokens:number;measured_output_tokens:number};
 type Connection={
+ identity_mode?:'personal'|'service';owner_id?:string;owner?:string;
  id:string;name:string;client_type:keyof typeof clients;webhook_destination:string|null;project_id:string|null;project:string|null;
  agent_id:string|null;agent:string|null;model:string|null;allowed_models:string[];allow_model_choice:boolean;
  model_access:'selected'|'all';model_policies:Record<string,ModelPolicy>;can_cancel:boolean;
@@ -42,17 +43,17 @@ function ConnectionStatus({connection}:{connection:Connection}){
  return <span className="connection-status" data-status={status}><i aria-hidden="true"/>{status}</span>;
 }
 
-export default function Connections({tick,visible=true}:{tick:number;visible?:boolean}){
+export default function Connections({tick,visible=true,projectId=''}:{tick:number;visible?:boolean;projectId?:string}){
  const {role}=useSession();
  return <section className="page settings-page connections-page">
-  {role==='ADMIN'?<Manager tick={tick} visible={visible}/>:<>
+  {role==='ADMIN'?<Manager tick={tick} visible={visible} projectId={projectId}/>:<>
    <header className="page-head"><div><h1>Connections</h1><p>API access for apps, services, and automation.</p></div></header>
    <div className="notice">An administrator can manage API access.</div>
   </>}
  </section>;
 }
 
-function Manager({tick,visible}:{tick:number;visible:boolean}){
+function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId:string}){
  const [revision,setRevision]=useState(0),[editing,setEditing]=useState<Connection|null|undefined>();
  const [key,setKey]=useState<{id:string;token:string}|null>(null),[copied,setCopied]=useState(false);
  const [keyAction,setKeyAction]=useState<{type:'reveal'|'rotate';connection:Connection}|null>(null);
@@ -62,7 +63,7 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
  const {data:storage}=useResource('connections/key-storage',tick);
  const storageAvailable=storage?.available===true;
  const [showRevoked,setShowRevoked]=useState(false);
- const rows:Connection[]=(data??[]).filter((row:Connection)=>showRevoked||!row.revoked_at);
+ const rows:Connection[]=(data??[]).filter((row:Connection)=>(showRevoked||!row.revoked_at)&&(!projectId||row.project_id===projectId));
  const selected=rows.find(row=>row.id===selection);
  const reload=()=>setRevision(value=>value+1);
  const keyPanel=useRef<HTMLHeadingElement>(null);
@@ -181,8 +182,8 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
     {selected.overlap_until&&<div><dt>Previous key accepted until</dt><dd>{dateTime(selected.overlap_until)}</dd></div>}
     <div><dt>Last used</dt><dd>{dateTime(selected.last_used_at)}</dd></div>
    </dl>
-   <ConnectionProgramScope key={selected.id} id={selected.id} revoked={!!selected.revoked_at}/>
-   <ConnectionActivity key={selected.id} connection={selected} tick={tick+revision}/>
+   <ConnectionProgramScope key={'scope:'+selected.id} id={selected.id} revoked={!!selected.revoked_at}/>
+   <ConnectionActivity key={'activity:'+selected.id} connection={selected} tick={tick+revision}/>
   </section>}
   </>}
  </>;
@@ -322,14 +323,16 @@ function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable}:{stora
    expires_at:value('expires_at')?new Date(value('expires_at')).toISOString():null,
    can_discover:fields.has('can_discover'),can_submit:fields.has('can_submit'),can_read:fields.has('can_read'),can_embed:fields.has('can_embed'),can_cancel:fields.has('can_cancel'),
    requests_per_minute:Number(value('requests_per_minute')),max_pending:Number(value('max_pending')),
-   timeout_seconds:Number(value('timeout_seconds')),max_output_tokens:Number(value('max_output_tokens')),context_tokens:Number(value('context_tokens')),webhook_destination:destination||null,...(!existing?{save_for_reveal:fields.has('save_for_reveal')}: {})});
+   timeout_seconds:Number(value('timeout_seconds')),max_output_tokens:Number(value('max_output_tokens')),context_tokens:Number(value('context_tokens')),webhook_destination:destination||null,...(!existing?{save_for_reveal:fields.has('save_for_reveal'),identity_mode:value('identity_mode')}: {})});
  }
 
  return <form className="connection-editor" onSubmit={submit}>
    <section className="box">
    <header>Connection details</header>
    <div className="form fields">
-    <label>Name<input name="name" required maxLength={120} defaultValue={existing?.name} autoFocus/></label>
+    <label>Name<input name="name"  required maxLength={120} defaultValue={existing?.name} autoFocus/></label>
+    {!existing&&<label>Execution identity<select name="identity_mode" defaultValue="service"><option value="service">Dedicated service identity</option><option value="personal">Owner's account</option></select></label>}
+    {existing&&<p>Execution identity {existing.identity_mode||'personal'}{existing.owner?' · Owner '+existing.owner:''}</p>}
     <label>Client<select name="client_type" defaultValue={existing?.client_type??'custom'}>{Object.entries(clients).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
    </div>
    </section>

@@ -1,11 +1,12 @@
 """Versioned CORE-AI API; this product does not depend on any other CORE product."""
+import hashlib
 import os
 import uuid
 
 import httpx
 from contextlib import asynccontextmanager
 from typing import Annotated
-from fastapi import FastAPI, Depends, HTTPException, Request, Response
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
@@ -58,12 +59,20 @@ async def internal_error(request, exc):
 
 @app.get('/api/workstation')
 def identity():
+    from pathlib import Path
+    import re
+
     try:
         db.query('SELECT 1')
         healthy = True
     except Exception:
         healthy = False
+    try:
+        revision = Path('source-commit').read_text().strip()
+    except OSError:
+        revision = ''
     return {'project_id': 'core-ai', 'contract_version': 1, 'release': __version__,
+            'revision': revision if re.fullmatch(r'[0-9a-f]{40}', revision) else None,
             'database_connected': healthy, 'independent': True}
 
 @app.get('/health')
@@ -85,11 +94,25 @@ def readiness(response: Response, user: User):
     except httpx.HTTPError:
         provider_online = False
     worker_online = bool(worker and worker['online'])
-    ready = worker_online and provider_online
+    lab = program_gateway.health()
+    lab_required = os.environ.get('CORE_AI_REQUIRE_LAB') == '1'
+    release = identity()
+    revision = release['revision']
+    lab_revision = lab['release_revision']
+    lab_agrees = bool(revision and lab_revision == revision)
+    rows = db.query('SELECT name,checksum FROM schema_migrations ORDER BY name')
+    import hashlib
+
+    ledger = hashlib.sha256(''.join(f"{row['name']}:{row['checksum']}\n" for row in rows).encode()).hexdigest()
+    ready = worker_online and provider_online and (
+        not lab_required or lab['launcher_ready'] and lab_agrees
+    )
     if not ready:
         response.status_code = 503
-    return {'ready': ready, 'database_connected': True, 'worker_online': worker_online,
-            'provider_online': provider_online}
+    return {'ready': ready, 'database_connected': release['database_connected'], 'worker_online': worker_online,
+            'provider_online': provider_online, 'revision': revision,
+            'migrations': {'count':len(rows),'ledger_digest':ledger},
+            'lab': {**lab,'required':lab_required,'matches_revision':lab_agrees}}
 
 
 class Credentials(BaseModel):
@@ -139,6 +162,7 @@ def projects(user: User, deleted: bool = False):
 
 @app.post('/api/v1/projects', status_code=201)
 def create_project(body: Project, user: User):
+    access.writer(user)
     ident = uuid.uuid4()
     with db.connect() as conn:
         conn.execute('INSERT INTO projects(id,name,description,owner_id,instructions) VALUES (%s,%s,%s,%s,%s)', (ident, body.name, body.description,user['id'],body.instructions))
@@ -155,10 +179,54 @@ class Agent(BaseModel):
     program_scope: list[str] | None = Field(default=None,max_length=200)
 
 @app.get('/api/v1/agents')
-def agents(user: User, include_deleted: bool = False):
-    return db.query("""SELECT * FROM agents
-        WHERE (owner_id=%s OR %s='ADMIN') AND (%s OR deleted_at IS NULL) ORDER BY created_at""",
-        (user['id'],user['role'],include_deleted))
+def agents(user: User, include_deleted: bool = False, project_id: uuid.UUID | None = None):
+    with db.connect() as conn:
+        if project_id is not None:
+            access.project(conn,user,project_id)
+        return conn.execute("""SELECT a.*,
+             (a.owner_id=%s OR %s='ADMIN') AS editable
+             FROM agents a LEFT JOIN project_agent_grants g ON g.agent_id=a.id AND g.project_id=%s
+             WHERE ((a.owner_id=%s OR %s='ADMIN') AND (%s OR a.deleted_at IS NULL))
+                OR (g.agent_version=a.version AND a.enabled AND a.deleted_at IS NULL)
+             ORDER BY a.created_at,a.id""",
+             (user['id'],user['role'],project_id,user['id'],user['role'],include_deleted)).fetchall()
+
+class AgentGrant(BaseModel):
+    version: int = Field(ge=1)
+
+@app.get('/api/v1/projects/{project_id}/agent-grants')
+def agent_grants(project_id: uuid.UUID, user: User):
+    with db.connect() as conn:
+        access.project(conn,user,project_id)
+        return conn.execute("""SELECT g.agent_id,g.agent_version AS version,a.name,
+            (a.enabled AND a.deleted_at IS NULL AND a.version=g.agent_version) AS available
+            FROM project_agent_grants g JOIN agents a ON a.id=g.agent_id
+            WHERE g.project_id=%s ORDER BY a.name,a.id""",(project_id,)).fetchall()
+
+@app.put('/api/v1/projects/{project_id}/agents/{agent_id}')
+def grant_agent(project_id: uuid.UUID, agent_id: uuid.UUID, body: AgentGrant, user: User):
+    with db.connect() as conn:
+        access.project(conn,user,project_id,True)
+        conn.execute('SELECT id FROM agents WHERE id=%s FOR UPDATE',(agent_id,))
+        profile=access.agent(conn,user,agent_id)
+        if profile['version']!=body.version or not profile['enabled'] or profile['deleted_at']:
+            raise HTTPException(409,'Review the current enabled agent version before sharing.')
+        conn.execute("""INSERT INTO project_agent_grants(project_id,agent_id,agent_version,issued_by)
+            VALUES (%s,%s,%s,%s) ON CONFLICT(project_id,agent_id) DO UPDATE SET
+            agent_version=excluded.agent_version,issued_by=excluded.issued_by,granted_at=now()""",
+            (project_id,agent_id,body.version,user['id']))
+        db.event('project.agent_granted',user['id'],{'project_id':str(project_id),'agent_id':str(agent_id),'version':body.version},conn=conn)
+    return {'ok':True}
+
+@app.delete('/api/v1/projects/{project_id}/agents/{agent_id}')
+def revoke_agent(project_id: uuid.UUID, agent_id: uuid.UUID, user: User):
+    with db.connect() as conn:
+        project=access.project(conn,user,project_id,True)
+        if project['owner_id']!=user['id']:
+            access.agent(conn,user,agent_id)
+        conn.execute('DELETE FROM project_agent_grants WHERE project_id=%s AND agent_id=%s',(project_id,agent_id))
+        db.event('project.agent_grant_revoked',user['id'],{'project_id':str(project_id),'agent_id':str(agent_id)},conn=conn)
+    return {'ok':True}
 
 @app.post('/api/v1/agents', status_code=201)
 def create_agent(body: Agent, user: User):
@@ -176,14 +244,17 @@ def create_agent(body: Agent, user: User):
 def update_agent(ident: uuid.UUID, body: Agent, user: User):
     from psycopg.types.json import Jsonb
     access.writer(user)
-    with db.connect() as conn:access.agent(conn,user,ident)
     if any(t not in agent_runtime.SCHEMAS for t in body.tools):raise HTTPException(422,'Unsupported agent tool.')
     scope=capability_policy.validate_scope(body.program_scope)
-    row = db.query('UPDATE agents SET name=%s,instructions=%s,enabled=%s,runtime_mode=%s,tools=%s,program_scope=coalesce(%s,program_scope),version=version+1 WHERE id=%s AND deleted_at IS NULL RETURNING version',
-                   (body.name, body.instructions, body.enabled,body.runtime_mode,Jsonb(body.tools),Jsonb(scope) if scope is not None else None,ident), one=True)
-    if not row:
-        raise HTTPException(404, 'Agent not found.')
-    db.event('agent.updated', user['id'], {'id': str(ident), **row})
+    with db.connect() as conn:
+        conn.execute('SELECT id FROM agents WHERE id=%s FOR UPDATE',(ident,))
+        access.agent(conn,user,ident)
+        agent_factory.require_factory_activation(conn,ident,body.enabled)
+        row = conn.execute('UPDATE agents SET name=%s,instructions=%s,enabled=%s,runtime_mode=%s,tools=%s,program_scope=coalesce(%s,program_scope),version=version+1 WHERE id=%s AND deleted_at IS NULL RETURNING version',
+                       (body.name,body.instructions,body.enabled,body.runtime_mode,Jsonb(body.tools),Jsonb(scope) if scope is not None else None,ident)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Agent not found.')
+        db.event('agent.updated',user['id'],{'id':str(ident),**row},conn=conn)
     return row
 
 @app.delete('/api/v1/agents/{ident}')
@@ -233,6 +304,7 @@ def inference(body: Inference, user: User):
 
 class Run(BaseModel):
     research: research_workflow.Specification | None = None
+    request_id: uuid.UUID | None = None
     project_id: uuid.UUID
     agent_id: uuid.UUID
     prompt: str = Field(min_length=1, max_length=20000)
@@ -243,25 +315,51 @@ class Run(BaseModel):
     context_tokens: int = Field(default=8192,ge=1024,le=32768)
 
 @app.get('/api/v1/runs')
-def runs(user: User):
+def runs(user: User, project_id: uuid.UUID | None = None, before: uuid.UUID | None = None,
+         limit: Annotated[int,Query(ge=1,le=100)]=100):
+    with db.connect() as conn:
+        if project_id is not None:
+            access.project(conn,user,project_id)
+        if before is not None:
+            anchor=conn.execute('SELECT project_id,requested_by FROM runs WHERE id=%s',(before,)).fetchone()
+            if not anchor or anchor['project_id'] is None or (project_id is not None and anchor['project_id']!=project_id):
+                raise HTTPException(404,'Task page is unavailable.')
+            access.project(conn,user,anchor['project_id'])
     return db.query('''SELECT r.id,r.project_id,p.name AS project,r.agent_id,a.name AS agent,r.model,r.status,
         r.created_at,r.started_at,r.finished_at,left(r.prompt,200) AS prompt,w.phase AS research_phase
         FROM runs r JOIN projects p ON p.id=r.project_id JOIN agents a ON a.id=r.agent_id
         LEFT JOIN research_workflows w ON w.run_id=r.id
         WHERE p.deleted_at IS NULL AND (%s='ADMIN' OR (EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=r.project_id AND m.user_id=%s)
                              AND (w.run_id IS NULL OR r.requested_by=%s)))
-        ORDER BY r.created_at DESC LIMIT 100''',(user['role'],user['id'],user['id']))
+        AND (%s::uuid IS NULL OR r.project_id=%s)
+        AND (%s::uuid IS NULL OR (r.created_at,r.id)<(SELECT created_at,id FROM runs WHERE id=%s))
+        ORDER BY r.created_at DESC,r.id DESC LIMIT %s''',
+        (user['role'],user['id'],user['id'],project_id,project_id,before,before,limit))
 
 @app.post('/api/v1/runs', status_code=201)
 def submit_run(body: Run, user: User):
     with db.connect() as conn:
         access.project(conn,user,body.project_id,True)
-        agent = access.agent(conn,user,body.agent_id)
-        if not agent['enabled']:
+        digest=None
+        if body.request_id:
+            digest=hashlib.sha256(body.model_dump_json(exclude={'request_id'}).encode()).hexdigest()
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                         (f"workspace-task:{user['id']}:{body.request_id}",))
+            prior=conn.execute("""SELECT id,workspace_request_digest FROM runs
+                WHERE requested_by=%s AND workspace_request_id=%s""",(user['id'],body.request_id)).fetchone()
+            if prior:
+                if prior['workspace_request_digest']!=digest:
+                    raise HTTPException(409,'This request identifier was used for a different task.')
+                return {'id':prior['id']}
+        agent = access.agent_for_project(conn,user,body.agent_id,body.project_id)
+        if not agent['enabled'] or agent['deleted_at']:
             raise HTTPException(422, 'Choose an existing project and enabled agent.')
         ident = run_queue.enqueue(conn, project_id=body.project_id, agent=agent, prompt=body.prompt,
                                   model=body.model, user_id=user['id'], timeout_seconds=body.timeout_seconds or execution_policy.get().task_seconds,
                                   max_output_tokens=body.max_output_tokens,context_tokens=body.context_tokens,scheduled=bool(body.research and body.research.scheduled_for))
+        if body.request_id:
+            conn.execute('UPDATE runs SET workspace_request_id=%s,workspace_request_digest=%s WHERE id=%s',
+                         (body.request_id,digest,ident))
         if body.research:
             if not body.prompt.strip() or '\x00' in body.prompt:
                 raise HTTPException(422,'Enter a nonempty research goal.')
@@ -382,9 +480,9 @@ def integrations(user: User):
     if user['role'] == 'ADMIN':
         connected = db.query("""
             SELECT c.id,c.name,c.client_type,c.model_access,c.webhook_destination IS NOT NULL AS has_webhook
-            FROM automation_connections c JOIN users u ON u.id=c.created_by
+            FROM automation_connections c JOIN automation_connection_identities i ON i.id=c.id
             WHERE c.revoked_at IS NULL AND NOT c.paused
-              AND (c.expires_at IS NULL OR c.expires_at>now()) AND u.enabled AND u.role='ADMIN'
+              AND (c.expires_at IS NULL OR c.expires_at>now()) AND i.available
             ORDER BY c.created_at DESC LIMIT 200
         """)
     return {'connected': connected, 'policy':'Optional versioned API connections. No other product is required.'}

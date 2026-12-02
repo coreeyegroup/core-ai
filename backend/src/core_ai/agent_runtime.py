@@ -4,7 +4,7 @@ import time
 import httpx
 from pydantic import BaseModel,ConfigDict,Field
 from psycopg.types.json import Jsonb
-from . import access,db,models,program_gateway,capability_policy,execution_policy
+from . import access,db,models,program_gateway,capability_policy,execution_policy,retrieval
 from .workspace import Artifact,new_artifact
 
 class Query(BaseModel):
@@ -26,17 +26,14 @@ SCHEMAS={'knowledge.search':('knowledge_search','Search the current project sour
          'program.run':('program_run','Run an approved offline recipe with a JSON values array and optional current-project file ID. Mock research is not live evidence; no orders or host commands.',program_gateway.AgentProgram)}
 
 def actor(run,write=False):
-    with db.connect() as conn:
-        user=conn.execute('SELECT id,role FROM users WHERE id=%s AND enabled',(run['requested_by'],)).fetchone()
-        if not user:raise ValueError('The requesting account is inactive.')
-        access.writer(user)
-        if run['project_id'] is not None:
-            access.project(conn,user,run['project_id'],write)
-        return user
+    return capability_policy.current_actor(run,write)
+
 
 def check_cancel(run,stopping):
     state=db.query('SELECT status FROM runs WHERE id=%s',(run['id'],),one=True)
     if stopping.is_set() or not state or state['status']!='RUNNING':raise InterruptedError('Execution stopped.')
+    user=actor(run,write=bool(run.get('project_id')))
+    capability_policy.verify_profile(run,user)
 
 def dispatch(run,name,args,step):
     if name not in run['tools'] or name not in SCHEMAS:raise ValueError('This tool is not authorized for the agent.')
@@ -57,7 +54,7 @@ def dispatch(run,name,args,step):
     with db.connect() as conn:
         access.project(conn,user,run['project_id'],name=='artifact.create')
         if name=='knowledge.search':
-            result={'sources':conn.execute("SELECT id,title,version,left(content,1800) AS excerpt FROM documents WHERE project_id=%s AND enabled AND to_tsvector('simple',title||' '||content) @@ plainto_tsquery('simple',%s) LIMIT 5",(run['project_id'],body.query)).fetchall()}
+            result={'sources':retrieval.search(run['project_id'],body.query,limit=5,excerpt_chars=1800,conn=conn),'method':'lexical'}
         elif name=='project.inspect':
             p=access.project(conn,user,run['project_id'])
             result={'id':p['id'],'name':p['name'],'description':p['description'],'sources':conn.execute('SELECT id,title,version FROM documents WHERE project_id=%s AND enabled ORDER BY created_at LIMIT 50',(run['project_id'],)).fetchall()}
@@ -69,7 +66,7 @@ def dispatch(run,name,args,step):
             result={'artifact_id':str(artifact),'title':body.title,'visibility':'PRIVATE'}
         safe=json.loads(json.dumps(result,default=str))
         conn.execute("INSERT INTO agent_steps(run_id,step,kind,tool,input,result) VALUES (%s,%s,'tool',%s,%s,%s)",(run['id'],step,name,Jsonb(args),Jsonb(safe)))
-        db.event('tool.completed',user['id'],{'tool':name,'step':step,'result':safe},run['id'],conn)
+        db.event('tool.completed',user['id'],{'tool':name,'step':step},run['id'],conn)
     return safe
 
 def execute(run,stopping):

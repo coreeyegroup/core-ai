@@ -76,6 +76,7 @@ class Connection(BaseModel):
 
 class ConnectionCreate(Connection):
     save_for_reveal: bool = False
+    identity_mode: Literal['personal', 'service'] = 'personal'
 
 
 class Job(BaseModel):
@@ -101,10 +102,12 @@ def list_connections(user: User):
                c.timeout_seconds,c.max_output_tokens,c.context_tokens,c.created_at,c.revoked_at,
                CASE WHEN c.previous_valid_until>now() THEN c.previous_valid_until END AS overlap_until,
                c.expires_at<=now() AS expired, c.encrypted_token IS NOT NULL AS can_reveal,
-               u.enabled AND u.role='ADMIN' AND (p.archived_at IS NULL AND p.deleted_at IS NULL)
-                 AND (c.agent_id IS NULL OR (a.enabled AND a.runtime_mode='analysis')) AS scope_available
+               CASE WHEN c.service_user_id IS NULL THEN 'personal' ELSE 'service' END AS identity_mode,
+               i.owner_id,i.owner,i.owner_active,
+               i.available AND (p.archived_at IS NULL AND p.deleted_at IS NULL)
+                 AND (c.agent_id IS NULL OR (a.enabled AND a.deleted_at IS NULL AND a.runtime_mode='analysis')) AS scope_available
         FROM automation_connections c LEFT JOIN projects p ON p.id=c.project_id
-        LEFT JOIN agents a ON a.id=c.agent_id JOIN users u ON u.id=c.created_by
+        LEFT JOIN agents a ON a.id=c.agent_id JOIN automation_connection_identities i ON i.id=c.id
         ORDER BY c.created_at DESC
     """)
 
@@ -125,7 +128,7 @@ def analysis_agent(conn, user, agent_id):
     if agent_id is None:
         return {}
     agent = access.agent(conn, user, agent_id)
-    if not agent['enabled'] or agent['runtime_mode'] != 'analysis':
+    if not agent['enabled'] or agent['deleted_at'] is not None or agent['runtime_mode'] != 'analysis':
         raise HTTPException(422, 'Choose an enabled Analysis agent.')
     return agent
 
@@ -147,19 +150,36 @@ def settings(conn, body, user, previous=None):
                                     for name, policy in body.model_policies.items()}), body.can_cancel, body.can_embed, body.context_tokens)
 
 
+def service_identity(conn, project_id):
+    principal = uuid.uuid4()
+    conn.execute("""INSERT INTO users(id,username,password_hash,role,is_service)
+                    VALUES (%s,%s,'!','EDITOR',true)""", (principal, 'service-' + principal.hex))
+    set_service_project(conn, principal, project_id)
+    return principal
+
+
+def set_service_project(conn, principal, project_id):
+    conn.execute('DELETE FROM project_members WHERE user_id=%s', (principal,))
+    if project_id is not None:
+        conn.execute("INSERT INTO project_members(project_id,user_id,role) VALUES (%s,%s,'EDITOR')",
+                     (project_id, principal))
+
+
 @router.post('/connections', status_code=201)
 def create_connection(body: ConnectionCreate, user: User):
     access.admin(user)
     ident, token = uuid.uuid4(), 'coreai_' + secrets.token_urlsafe(32)
     encrypted = key_storage.transform(token.encode('ascii')) if body.save_for_reveal else None
     with db.connect() as conn:
+        values = settings(conn, body, user)
+        principal = service_identity(conn, body.project_id) if body.identity_mode == 'service' else None
         conn.execute("""
             INSERT INTO automation_connections(id,token_hash,created_by,name,project_id,agent_id,model,allowed_models,
                 allow_model_choice,expires_at,requests_per_minute,max_pending,timeout_seconds,max_output_tokens,
-                client_type,can_discover,can_submit,can_read,webhook_destination,model_access,model_policies,can_cancel,can_embed,context_tokens,encrypted_token)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        """, (ident, auth.token_hash(token), user['id'], *settings(conn, body, user), encrypted))
-        db.event('connection.created', user['id'], {'id': str(ident)}, conn=conn)
+                client_type,can_discover,can_submit,can_read,webhook_destination,model_access,model_policies,can_cancel,can_embed,context_tokens,encrypted_token,service_user_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (ident, auth.token_hash(token), user['id'], *values, encrypted, principal))
+        db.event('connection.created', user['id'], {'id': str(ident), 'identity_mode': body.identity_mode}, conn=conn)
     return {'id': ident, 'token': token}
 
 
@@ -168,7 +188,7 @@ def update_connection(ident: uuid.UUID, body: Connection, user: User):
     access.admin(user)
     with db.connect() as conn:
         previous = conn.execute("""
-            SELECT project_id,agent_id,webhook_destination,model_access,model_policies,can_cancel,can_embed,context_tokens FROM automation_connections
+            SELECT project_id,agent_id,webhook_destination,model_access,model_policies,can_cancel,can_embed,context_tokens,service_user_id FROM automation_connections
             WHERE id=%s AND revoked_at IS NULL FOR UPDATE
         """, (ident,)).fetchone()
         if not previous:
@@ -184,7 +204,55 @@ def update_connection(ident: uuid.UUID, body: Connection, user: User):
                 model_access=%s,model_policies=%s,can_cancel=%s,can_embed=%s,context_tokens=%s
             WHERE id=%s
         """, (*settings(conn, body, user, previous), ident))
+        if previous['service_user_id'] and body.project_id != previous['project_id']:
+            set_service_project(conn, previous['service_user_id'], body.project_id)
         db.event('connection.updated', user['id'], {'id': str(ident)}, conn=conn)
+    return {'ok': True}
+
+
+class Ownership(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    owner_id: uuid.UUID
+    convert_to_service: bool = False
+
+
+@router.put('/connections/{ident}/ownership')
+def transfer_ownership(ident: uuid.UUID, body: Ownership, user: User):
+    access.admin(user)
+    with db.connect() as conn:
+        current = conn.execute("""
+            SELECT project_id,agent_id,service_user_id,coalesce(owner_id,created_by) AS owner_id
+            FROM automation_connections WHERE id=%s AND revoked_at IS NULL FOR UPDATE
+        """, (ident,)).fetchone()
+        if current is None:
+            raise HTTPException(404, 'Active connection not found.')
+        owner = conn.execute("""SELECT id,role FROM users WHERE id=%s AND enabled AND role='ADMIN'
+                                AND NOT is_service FOR SHARE""", (body.owner_id,)).fetchone()
+        if owner is None:
+            raise HTTPException(422, 'Select an active administrator as the connection owner.')
+        principal = current['service_user_id']
+        converting = body.convert_to_service and principal is None
+        if body.owner_id == current['owner_id'] and not converting:
+            return {'ok': True}
+        if principal is None and conn.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM runs WHERE connection_id=%s AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
+                UNION ALL
+                SELECT 1 FROM program_jobs WHERE connection_id=%s AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
+            ) AS pending
+        """, (ident, ident)).fetchone()['pending']:
+            raise HTTPException(409, 'Wait for active connection jobs before changing the execution identity.')
+        if current['project_id'] is not None:
+            access.project(conn, owner, current['project_id'], True)
+        analysis_agent(conn, owner, current['agent_id'])
+        if converting:
+            principal = service_identity(conn, current['project_id'])
+        conn.execute('UPDATE automation_connections SET owner_id=%s,service_user_id=%s WHERE id=%s',
+                     (owner['id'], principal, ident))
+        db.event('connection.ownership_changed', user['id'], {
+            'id':str(ident), 'previous_owner_id':str(current['owner_id']), 'owner_id':str(owner['id']),
+            'identity_mode':'service' if principal else 'personal',
+        }, conn=conn)
     return {'ok': True}
 
 
@@ -302,16 +370,71 @@ def authenticated_connection(conn, request):
     if match:
         digest = auth.token_hash(match[1])
         connection = conn.execute("""
-            SELECT c.*, u.role FROM automation_connections c JOIN users u ON u.id=c.created_by
+            SELECT c.*, i.actor_id,i.role FROM automation_connections c
+            JOIN automation_connection_identities i ON i.id=c.id
             WHERE (c.token_hash=%s OR (c.previous_token_hash=%s AND c.previous_valid_until>now()))
               AND c.revoked_at IS NULL AND NOT c.paused
-              AND (c.expires_at IS NULL OR c.expires_at>now()) AND u.enabled AND u.role='ADMIN'
+              AND (c.expires_at IS NULL OR c.expires_at>now()) AND i.available
             FOR UPDATE OF c
         """, (digest, digest)).fetchone()
         if connection:
             conn.execute('UPDATE automation_connections SET last_used_at=now() WHERE id=%s', (connection['id'],))
             return connection
     raise HTTPException(401, 'Provide an active connection key.', headers={'WWW-Authenticate': 'Bearer'})
+
+
+def actor(connection):
+    return {'id': connection['actor_id'], 'role': connection['role']}
+
+
+def execution_connection(conn, ident):
+    return conn.execute("""
+        SELECT c.*,i.actor_id,i.role FROM automation_connections c
+        JOIN automation_connection_identities i ON i.id=c.id
+        WHERE c.id=%s AND c.revoked_at IS NULL AND NOT c.paused AND i.available
+          AND (c.expires_at IS NULL OR c.expires_at>now())
+        FOR SHARE OF c
+    """, (ident,)).fetchone()
+
+
+def connection_agent(conn, connection):
+    if connection['agent_id'] is None:
+        return {}
+    agent = conn.execute("""SELECT * FROM agents WHERE id=%s AND enabled AND deleted_at IS NULL
+                           AND runtime_mode='analysis'""", (connection['agent_id'],)).fetchone()
+    if agent is None:
+        raise HTTPException(422, 'Choose an enabled Analysis agent.')
+    return agent
+
+
+def authorize_execution(conn, run):
+    connection = execution_connection(conn, run['connection_id'])
+    if (not connection or run['requested_by'] != connection['actor_id']
+            or run['project_id'] != connection['project_id'] or run['agent_id'] != connection['agent_id']
+            or (run['operation'] == 'generation' and not connection['can_submit'])
+            or (run['operation'] == 'embedding' and not connection['can_embed'])
+            or (connection['model_access'] == 'selected' and run['model'] not in connection['allowed_models'])
+            or (not connection['allow_model_choice'] and run['model'] != connection['model'])
+            or not connection['model_policies'].get(run['model'], {}).get('enabled', True)
+            or run['runtime_mode'] != 'analysis'):
+        raise ValueError('Connection scope or execution permission changed.')
+    user = actor(connection)
+    if run['project_id'] is not None:
+        access.project(conn, user, run['project_id'], True)
+    connection_agent(conn, connection)
+    return user
+
+
+def authorize_program_execution(conn, job):
+    connection = execution_connection(conn, job['connection_id'])
+    if (not connection or job['owner_id'] != connection['actor_id']
+            or job['project_id'] != connection['project_id'] or not connection['can_submit']
+            or job['recipe'] not in connection['program_scope']):
+        raise ValueError('Connection program permission was revoked.')
+    user = actor(connection)
+    if job['project_id'] is not None:
+        access.project(conn, user, job['project_id'], True)
+    return user
 
 
 def installed_models(operation):
@@ -414,10 +537,10 @@ def enqueue_job(conn, connection, body, *, notify=False, retry_of=None, operatio
         raise HTTPException(429, 'Model request limit reached for this connection.', headers={'Retry-After': '60'})
     if usage['model_pending'] >= limits['max_pending']:
         raise HTTPException(409, 'The model queue for this connection is full.')
-    user = {'id': connection['created_by'], 'role': connection['role']}
+    user = actor(connection)
     if connection['project_id'] is not None:
         access.project(conn, user, connection['project_id'], True)
-    agent = analysis_agent(conn, user, connection['agent_id'])
+    agent = connection_agent(conn, connection)
     job_id = runs.enqueue(conn, project_id=connection['project_id'], agent=agent, prompt=body.prompt,
                         model=model, user_id=user['id'], connection_id=connection['id'], request_id=body.request_id,
                         timeout_seconds=limits['timeout_seconds'], max_output_tokens=limits['max_output_tokens'],
@@ -459,26 +582,34 @@ def submit_embedding(body: EmbeddingJob, request: Request):
 def test_connection(ident: uuid.UUID, body: Job, user: User, operation: Operation = 'generation'):
     access.admin(user)
     with db.connect() as conn:
-        connection = conn.execute("""
-            SELECT c.*,u.role FROM automation_connections c JOIN users u ON u.id=c.created_by
-            WHERE c.id=%s AND c.revoked_at IS NULL AND NOT c.paused AND u.enabled AND u.role='ADMIN'
-              AND (c.expires_at IS NULL OR c.expires_at>now()) FOR UPDATE OF c
-        """, (ident,)).fetchone()
+        # The connection row serializes enqueue, rate checks and idempotent retries.
+        conn.execute('SELECT id FROM automation_connections WHERE id=%s FOR UPDATE', (ident,)).fetchone()
+        connection = execution_connection(conn, ident)
         if not connection:
             raise HTTPException(409, 'The connection must be active before testing.')
         return {'id': enqueue_job(conn, connection, body, operation=operation)}
 
 
-def connection_job(conn, connection_id, ident):
+def connection_job(conn, connection_id, ident, connection=None):
     job = conn.execute("""
-        SELECT id,model,operation,status,output,error,created_at,finished_at
+        SELECT id,model,operation,status,output,error,created_at,finished_at,project_id,agent_id
         FROM runs WHERE id=%s AND connection_id=%s
     """, (ident, connection_id)).fetchone()
-    if not job:
+    if not job or (connection is not None and not job_in_scope(conn, connection, job)):
         raise HTTPException(404, 'Job not found.')
+    job.pop('project_id')
+    job.pop('agent_id')
     if job['operation'] == 'embedding' and job['output'] is not None:
         job['embeddings'] = json.loads(job.pop('output'))
     return job
+
+
+def job_in_scope(conn, connection, job):
+    if job['project_id'] != connection['project_id'] or job['agent_id'] != connection['agent_id']:
+        return False
+    if job['project_id'] is not None:
+        access.project(conn, actor(connection), job['project_id'])
+    return True
 
 
 @router.get('/connections/{connection_id}/jobs/{ident}')
@@ -494,7 +625,7 @@ def get_job(ident: uuid.UUID, request: Request):
         connection = authenticated_connection(conn, request)
         if not connection['can_read']:
             raise HTTPException(403, 'Job result access is disabled for this key.')
-        return connection_job(conn, connection['id'], ident)
+        return connection_job(conn, connection['id'], ident, connection)
 
 def model_usage(conn, connection_id):
     return conn.execute("""
@@ -536,7 +667,8 @@ def cancel_job(ident: uuid.UUID, request: Request):
         connection = authenticated_connection(conn, request)
         if not connection['can_cancel']:
             raise HTTPException(403, 'Job cancellation is disabled for this key.')
-        return runs.cancel(conn, ident, connection['created_by'], connection_id=connection['id'])
+        connection_job(conn, connection['id'], ident, connection)
+        return runs.cancel(conn, ident, connection['actor_id'], connection_id=connection['id'])
 
 
 @router.post('/connections/{connection_id}/jobs/{ident}/cancel')
@@ -545,25 +677,38 @@ def admin_cancel_job(connection_id: uuid.UUID, ident: uuid.UUID, user: User):
     with db.connect() as conn:
         return runs.cancel(conn, ident, user['id'], connection_id=connection_id)
 
+class WebhookReplay(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    request_id: RequestId
+
+
 @router.post('/connections/{connection_id}/jobs/{ident}/webhook/replay', status_code=202)
-def replay_webhook(connection_id: uuid.UUID, ident: uuid.UUID, user: User):
+def replay_webhook(connection_id: uuid.UUID, ident: uuid.UUID, user: User, body: WebhookReplay | None = None):
     access.admin(user)
     with db.connect() as conn:
         row = conn.execute("""
-            SELECT d.status,d.destination,d.attempts,coalesce(
+            SELECT d.status,d.destination,d.attempts,d.replay_generation,coalesce(
                 c.webhook_destination=d.destination AND NOT c.paused AND c.revoked_at IS NULL
-                AND (c.expires_at IS NULL OR c.expires_at>now()) AND u.enabled AND u.role='ADMIN',
-                false) AS active
+                AND (c.expires_at IS NULL OR c.expires_at>now()) AND i.available
+                AND i.actor_id=r.requested_by AND c.project_id IS NOT DISTINCT FROM r.project_id
+                AND c.agent_id IS NOT DISTINCT FROM r.agent_id,false) AS active
             FROM automation_webhook_deliveries d JOIN runs r ON r.id=d.run_id
-            JOIN automation_connections c ON c.id=r.connection_id JOIN users u ON u.id=c.created_by
+            JOIN automation_connections c ON c.id=r.connection_id
+            JOIN automation_connection_identities i ON i.id=c.id
             WHERE d.run_id=%s AND c.id=%s FOR UPDATE OF d,c
         """, (ident, connection_id)).fetchone()
         if not row:
             raise HTTPException(404, 'Webhook delivery not found.')
+        if body and conn.execute("SELECT 1 FROM automation_webhook_replays WHERE run_id=%s AND request_id=%s",
+                                 (ident,body.request_id)).fetchone():
+            return {'status':'PENDING'}
         if row['status'] not in ('FAILED', 'CANCELLED') or not row['active'] or row['destination'] not in webhooks.destinations():
             raise HTTPException(409, 'Replay requires a failed or cancelled delivery and an active, unchanged destination.')
-        conn.execute("""UPDATE automation_webhook_deliveries SET status='PENDING',attempts=0,
-                        next_attempt_at=now(),updated_at=now() WHERE run_id=%s""", (ident,))
+        generation=row['replay_generation']+1
+        conn.execute("""UPDATE automation_webhook_deliveries SET status='PENDING',attempts=0,replay_generation=%s,
+                        next_attempt_at=now(),updated_at=now() WHERE run_id=%s""", (generation,ident))
+        if body:
+            conn.execute('INSERT INTO automation_webhook_replays VALUES (%s,%s,%s)',(ident,body.request_id,generation))
         db.event('webhook.replayed', user['id'], {'previous_attempts': row['attempts']}, ident, conn)
     return {'status': 'PENDING'}
 
@@ -579,9 +724,9 @@ def retry_job(ident: uuid.UUID, body: Retry, request: Request):
         if not (connection['can_submit'] or connection['can_embed']):
             raise HTTPException(403, 'Job submission is disabled for this key.')
         source = conn.execute("""
-            SELECT status,request_id,prompt,model,operation FROM runs WHERE id=%s AND connection_id=%s
+            SELECT status,request_id,prompt,model,operation,project_id,agent_id FROM runs WHERE id=%s AND connection_id=%s
         """, (ident, connection['id'])).fetchone()
-        if not source:
+        if not source or not job_in_scope(conn, connection, source):
             raise HTTPException(404, 'Job not found.')
         if source['status'] not in ('FAILED', 'CANCELLED') or body.request_id == source['request_id']:
             raise HTTPException(409, 'Retry requires a failed or cancelled job and a new request ID.')

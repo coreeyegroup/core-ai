@@ -123,7 +123,7 @@ test('custom workbench navigates, splits and opens every implemented module',asy
   }
   if(options.method==='POST'&&key==='connections'){
    connectionWrites.push(JSON.parse(options.body));
-   result={id:'fixture-connection',token:'fixture-only'};
+   result={id:connectionWrites.length===1?'fixture-connection':'fixture-connection-'+connectionWrites.length,token:'fixture-only'};
    responses.connections=[{...connectionWrites.at(-1),id:result.id,allowed_models:[],scope_available:true}];
   }
   if(options.method==='POST'&&key==='connections/fixture-connection/revoke'){

@@ -28,3 +28,14 @@ def agent(conn,user,ident):
     row=conn.execute('SELECT * FROM agents WHERE id=%s',(ident,)).fetchone()
     if not row or (user.get('role','ADMIN')!='ADMIN' and row['owner_id']!=user['id']):raise HTTPException(404,'Agent not found or access unavailable.')
     return row
+
+def agent_for_project(conn,user,ident,project_id):
+    if project_id is None:
+        return agent(conn,user,ident)
+    row=conn.execute("""SELECT a.* FROM agents a LEFT JOIN project_agent_grants g
+        ON g.agent_id=a.id AND g.project_id=%s WHERE a.id=%s AND
+        (a.owner_id=%s OR %s='ADMIN' OR (g.agent_version=a.version AND a.enabled AND a.deleted_at IS NULL))""",
+        (project_id,ident,user['id'],user['role'])).fetchone()
+    if not row:
+        raise HTTPException(404,'Agent not found or access unavailable.')
+    return row

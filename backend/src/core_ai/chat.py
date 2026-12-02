@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator, model_validator
 from psycopg.types.json import Jsonb
 from . import skills
-from . import auth, db, models, access, runs, program_gateway, capability_policy, execution_policy
+from . import auth, db, models, access, runs, program_gateway, capability_policy, execution_policy, retrieval
 
 router = APIRouter(prefix='/api/v1/chat', tags=['chat'])
 ACTIVE = ('QUEUED','RUNNING','CANCEL_REQUESTED')
@@ -125,8 +125,8 @@ def enqueue(conn,ident,user,body):
     count=conn.execute('SELECT count(*) AS n FROM chat_messages WHERE conversation_id=%s',(ident,)).fetchone()['n']
     if count>=200: raise HTTPException(409,'This conversation has reached 200 messages. Start a new conversation to continue.')
     project_check(conn,body.project_id,user)
-    profile=access.agent(conn,user,body.agent_id) if body.agent_id else None
-    if profile and not profile['enabled']:raise HTTPException(422,'Choose an enabled agent profile.')
+    profile=access.agent_for_project(conn,user,body.agent_id,body.project_id) if body.agent_id else None
+    if profile and (not profile['enabled'] or profile['deleted_at']):raise HTTPException(422,'Choose an enabled agent profile.')
     program_tools=[]
     if body.use_programs:
         if not profile or profile['runtime_mode']!='tools' or 'program.run' not in profile['tools']:
@@ -152,9 +152,9 @@ def enqueue(conn,ident,user,body):
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'QUEUED')''',
         (generation,ident,question,answer,user['id'],body.request_id,digest,body.model,body.mode,body.instructions,body.project_id,body.temperature,body.max_tokens))
     context, versions = skills.snapshot(conn, body.agent_id, body.content, body.skill_selection)
-    conn.execute('''UPDATE chat_generations SET agent_id=%s,agent_instructions=%s,skill_context=%s,
+    conn.execute('''UPDATE chat_generations SET agent_id=%s,agent_version=%s,agent_instructions=%s,skill_context=%s,
                  skill_versions=%s,program_tools=%s,program_scope=%s WHERE id=%s''',
-                 (body.agent_id, profile['instructions'] if profile else '', context, Jsonb(versions),Jsonb(program_tools),Jsonb(profile['program_scope'] if profile else []), generation))
+                 (body.agent_id, profile['version'] if profile else None, profile['instructions'] if profile else '', context, Jsonb(versions),Jsonb(program_tools),Jsonb(profile['program_scope'] if profile else []), generation))
     conn.execute('UPDATE conversations SET agent_id=%s WHERE id=%s',(body.agent_id,ident))
     title=body.content.strip().splitlines()[0][:70] if count==0 and row['title']=='New chat' else row['title']
     conn.execute('''UPDATE conversations SET title=%s,model=%s,mode=%s,instructions=%s,project_id=%s,temperature=%s,max_tokens=%s,updated_at=now() WHERE id=%s''',
@@ -163,13 +163,16 @@ def enqueue(conn,ident,user,body):
     return {'id':generation,'conversation_id':ident,'assistant_message_id':answer}
 
 @router.get('/conversations')
-def conversations(q: str = '', archived: bool = False, project_id:uuid.UUID|None=None, all_statuses:bool=False,user=Depends(auth.session)):
+def conversations(q: str = '', archived: bool = False, project_id:uuid.UUID|None=None, all_statuses:bool=False, before:uuid.UUID|None=None,
+                  limit:int=Query(200,ge=1,le=200),user=Depends(auth.session)):
     q=q[:200]
     return db.query('''SELECT c.*, (SELECT count(*) FROM chat_messages m WHERE m.conversation_id=c.id) AS message_count
         FROM conversations c WHERE c.user_id=%s AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND p.deleted_at IS NOT NULL)
         AND (%s OR c.archived=%s) AND (%s::uuid IS NULL OR c.project_id=%s) AND
         (%s='' OR c.title ILIKE %s OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.content ILIKE %s))
-        ORDER BY c.pinned DESC,c.updated_at DESC LIMIT 200''',(user['id'],all_statuses,archived,project_id,project_id,q,'%'+q+'%','%'+q+'%'))
+        AND (%s::uuid IS NULL OR (c.pinned,c.updated_at,c.id)<(SELECT pinned,updated_at,id FROM conversations WHERE id=%s AND user_id=%s))
+        ORDER BY c.pinned DESC,c.updated_at DESC,c.id DESC LIMIT %s''',
+        (user['id'],all_statuses,archived,project_id,project_id,q,'%'+q+'%','%'+q+'%',before,before,user['id'],limit))
 
 @router.get('/statuses')
 def statuses(ids: list[uuid.UUID] = Query(max_length=48), user=Depends(auth.session)):
@@ -190,19 +193,23 @@ def conversation(ident:uuid.UUID,user=Depends(auth.session)):
         row=owned(conn,ident,user['id'])
         row['messages']=conn.execute('SELECT * FROM chat_messages WHERE conversation_id=%s ORDER BY sequence',(ident,)).fetchall()
         sources=conn.execute("""
-            SELECT DISTINCT g.assistant_message_id,d.id,d.title
+            SELECT DISTINCT g.assistant_message_id,d.id,coalesce(v.title,d.title) AS title,v.version,
+                  e.detail->'source_excerpts'->d.id::text AS excerpt
             FROM chat_generations g
             JOIN events e ON e.action='chat.sources' AND e.detail->>'generation_id'=g.id::text
             CROSS JOIN LATERAL jsonb_array_elements_text(e.detail->'sources') AS selected(id)
             JOIN documents d ON d.id=selected.id::uuid AND d.project_id=g.project_id
+            LEFT JOIN document_versions v ON v.document_id=d.id AND v.version::text=e.detail->'source_versions'->>d.id::text
             WHERE g.conversation_id=%s AND (%s='ADMIN' OR EXISTS (
                 SELECT 1 FROM project_members m WHERE m.project_id=d.project_id AND m.user_id=%s))
-            ORDER BY d.title,d.id
+            ORDER BY title,d.id
         """,(ident,user['role'],user['id'])).fetchall()
         sources_by_message={}
         for source in sources:
-            sources_by_message.setdefault(source['assistant_message_id'],[]).append(
-                {'id':source['id'],'title':source['title']})
+            item={'id':source['id'],'title':source['title']}
+            if source['version'] is not None:
+                item.update(version=source['version'],excerpt=source['excerpt'])
+            sources_by_message.setdefault(source['assistant_message_id'],[]).append(item)
         skill_versions = conn.execute('''SELECT assistant_message_id,skill_versions,program_steps FROM chat_generations
             WHERE conversation_id=%s''', (ident,)).fetchall()
         skills_by_message = {item['assistant_message_id']: item['skill_versions'] for item in skill_versions}
@@ -322,15 +329,18 @@ def recover():
 
 def claim():
     with db.connect() as conn:
-        conn.execute('SELECT pg_advisory_xact_lock(187875436)')
-        for table in ('runs','chat_generations'):
-            if conn.execute(f"SELECT id FROM {table} WHERE status IN ('RUNNING','CANCEL_REQUESTED') LIMIT 1").fetchone(): return None
-        row=conn.execute("SELECT * FROM chat_generations WHERE status='QUEUED' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
-        if row:
-            conn.execute("UPDATE chat_generations SET status='RUNNING',started_at=now(),lease_until=now()+interval '30 seconds' WHERE id=%s",(row['id'],))
-            conn.execute("UPDATE chat_messages SET status='RUNNING' WHERE id=%s",(row['assistant_message_id'],))
-            db.event('chat.started',detail={'conversation_id':str(row['conversation_id']),'generation_id':str(row['id'])},conn=conn)
-        return row
+        candidate=execution_policy.next_job(conn,kinds=['chat'])
+        return claim_chat(conn,candidate['id']) if candidate else None
+
+
+def claim_chat(conn,ident):
+    row=conn.execute("SELECT * FROM chat_generations WHERE id=%s AND status='QUEUED' FOR UPDATE SKIP LOCKED",(ident,)).fetchone()
+    if row:
+        conn.execute("UPDATE chat_generations SET status='RUNNING',started_at=now(),lease_until=now()+interval '30 seconds' WHERE id=%s",(ident,))
+        conn.execute("UPDATE chat_messages SET status='RUNNING' WHERE id=%s",(row['assistant_message_id'],))
+        db.event('chat.started',detail={'conversation_id':str(row['conversation_id']),'generation_id':str(ident)},conn=conn)
+        row['status']='RUNNING'
+    return row
 
 
 def persist(row,text):
@@ -383,12 +393,12 @@ def context(row):
     if row['project_id']:
         with db.connect() as conn:p=access.project(conn,user,row['project_id'])
         system+='\nProject instructions:\n'+p['instructions']
-        docs=db.query("""SELECT id,title,version,left(content,1800) AS content FROM documents WHERE project_id=%s AND enabled AND
-            to_tsvector('simple',title||' '||content) @@ plainto_tsquery('simple',%s) ORDER BY ts_rank(to_tsvector('simple',title||' '||content),
-            plainto_tsquery('simple',%s)) DESC,id LIMIT 3""",(row['project_id'],question['content'],question['content']))
-        system+='\nProject reference excerpts (cite [UUID] when used):\n'+'\n'.join('['+str(d['id'])+'] '+d['title']+'\n'+d['content'] for d in docs)
-        db.event('chat.sources',detail={'generation_id':str(row['id']),'sources':[str(d['id']) for d in docs],
-            'source_versions':{str(d['id']):d['version'] for d in docs}})
+        docs=retrieval.search(row['project_id'],question['content'],limit=3,excerpt_chars=1800)
+        system+='\nProject reference excerpts (cite [UUID] when used):\n'+'\n'.join(
+            '['+str(d['id'])+'] '+d['title']+' (version '+str(d['version'])+')\n'+d['excerpt'] for d in docs)
+        if not docs:
+            system+='No matching project source was found.'
+        db.event('chat.sources',detail={'generation_id':str(row['id']),**retrieval.evidence(docs)})
     return [{'role':'system','content':system},*selected]
 
 
@@ -424,18 +434,27 @@ def execute_programs(row,stopping):
         record_model=lambda _:None,record_metrics=lambda value:db.query("UPDATE chat_generations SET metrics=%s WHERE id=%s",(Jsonb(value),row["id"])),
         options={"temperature":row["temperature"],"num_predict":row["max_tokens"],"num_ctx":8192},budget=policy.chat_seconds,policy=policy)
 
+def verify_execution_access(row):
+    user=capability_policy.current_actor(row,write=bool(row.get('project_id')))
+    capability_policy.verify_profile(row,user)
+
+
 def execute(row,stopping):
     text=''
     last_save=last_check=time.monotonic()
     started=last_save
     try:
         policy=execution_policy.get()
-        execution_policy.admit_model(row['model'],policy)
+        execution_policy.admit_model(row['model'],policy,context_tokens=8192)
+        verify_execution_access(row)
         if row.get('program_tools'):
             text=execute_programs(row,stopping)
+            verify_execution_access(row)
             finish(row,'SUCCEEDED',text)
             return
-        with httpx.Client(timeout=execution_policy.timeout(policy.model_read_seconds),trust_env=False,follow_redirects=False) as client:
+        terminal=None
+        last_access=started
+        with httpx.Client(timeout=execution_policy.timeout(min(policy.model_read_seconds,policy.chat_seconds)),trust_env=False,follow_redirects=False) as client:
             with client.stream('POST',models.config()['endpoint']+'/api/chat',json={'model':row['model'],'messages':context(row),
                 'stream':True,'options':{'temperature':row['temperature'],'num_predict':row['max_tokens'],'num_ctx':8192},'keep_alive':'5m'}) as response:
                 response.raise_for_status()
@@ -450,6 +469,9 @@ def execute(row,stopping):
                             finish(row,'CANCELLED',text)
                             return
                         last_check=now
+                    if now-last_access>=1:
+                        verify_execution_access(row)
+                        last_access=now
                     if now-started>policy.chat_seconds: raise TimeoutError('Chat execution budget exhausted.')
                     if not line: continue
                     data=json.loads(line)
@@ -460,9 +482,19 @@ def execute(row,stopping):
                     if now-last_save>.2:
                         persist(row,text)
                         last_save=now
-                    if data.get('done'): break
+                    if data.get('done') is True:
+                        terminal=data
+                        break
+        if terminal is None:
+            finish(row,'FAILED',text,'Model stream ended before completion. Partial text was retained. Retry to continue.')
+            return
+        verify_execution_access(row)
         if not text.strip(): raise ValueError('The model returned no text. Choose a text-generation model or retry.')
-        db.query('UPDATE chat_generations SET metrics=%s WHERE id=%s',(Jsonb(models.metrics(data,started)),row['id']))
+        db.query('UPDATE chat_generations SET metrics=%s WHERE id=%s',(Jsonb(models.metrics(terminal,started)),row['id']))
         finish(row,'SUCCEEDED',text)
+    except HTTPException as exc:
+        finish(row,'FAILED',text,str(exc.detail))
+    except httpx.TimeoutException:
+        finish(row,'FAILED',text,'Model response timed out. Check model connectivity, then retry.')
     except Exception as exc:
         finish(row,'FAILED',text,'Reply failed ('+type(exc).__name__+'). Check the model connection or choose another model, then retry.')

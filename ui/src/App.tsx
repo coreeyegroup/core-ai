@@ -1,7 +1,7 @@
 import {Component,Fragment,useEffect,useRef,useState,type CSSProperties,type KeyboardEvent as ReactKeyboardEvent,type ReactNode} from 'react';
 import {MessageSquare,MessageSquarePlus,Compass,Plus,Folder,Files,FileText,Bot,ListTodo,BookOpen,Wrench,Activity,Shield,Settings as SettingsIcon,LayoutDashboard,Plug,Search,Command as CommandIcon,LogOut,PanelRight,Columns2,X,Maximize2,ExternalLink,ChevronDown,Workflow,SlidersHorizontal} from 'lucide-react';
 import {api,newId,setCsrf} from './api';
-import {views,defaults,restore,closeTab,focusView,readView,key,type Layout,type View} from './layout';
+import {views,defaults,restore,closeTab,focusView,readView,readLocation,locationSearch,emptyResource,key,type Layout,type View,type ResourceLocation} from './layout';
 import {appearanceKey,defaultAppearance,restoreAppearance,typographyVersion,type Appearance} from './appearance';
 import {MenuBar,CommandPalette,ResizeHandle,type Command} from './WorkbenchControls';
 import {Module,Inspector,Activity as ActivityPanel,ErrorNote} from './Modules';
@@ -42,6 +42,7 @@ function ProjectNavigation({tick,canCreate,selected,open}:{tick:number;canCreate
 class Boundary extends Component<{children:ReactNode},{error:boolean}>{state={error:false};static getDerivedStateFromError(){return {error:true};}render(){return this.state.error?<div className="error">This panel could not render. <button onClick={()=>this.setState({error:false})}>Retry panel</button></div>:this.props.children;}}
 function safeGet(k:string){try{return localStorage.getItem(k);}catch{return null;}}
 const detached=new URLSearchParams(window.location.search).get('detached')==='1';
+const resourceKey=(layout:Layout,index:number,view:View)=>layout.workspace+':'+layout.paneIds[index]+':'+view;
 function initial(){const l=restore(safeGet(key)),v=readView(window.location.search);return v?(detached?{...defaults(),groups:[[v]],active:[v],left:false,bottom:false}:focusView(l,v)):l;}
 const icons:Record<View,typeof MessageSquare>={Chat:MessageSquare,Setup:Compass,Overview:LayoutDashboard,Projects:Folder,Files,Artifacts:FileText,Agents:Bot,Skills:BookOpen,Tasks:ListTodo,Knowledge:BookOpen,Tools:Wrench,Models:SlidersHorizontal,Integrations:Plug,Operations:Activity,Settings:SettingsIcon,Access:Shield,Capabilities:Shield,Workflows:Workflow};
 const navGroups:{label:string;items:View[]}[]=[{label:'Workspace',items:['Chat','Setup','Projects','Files','Artifacts']},{label:'Build & automate',items:['Agents','Skills','Tasks','Knowledge','Tools','Workflows']},{label:'Manage',items:['Overview','Models','Integrations','Operations','Access','Capabilities','Settings']}];
@@ -50,13 +51,27 @@ type Right={kind:'artifact';id:string}|{kind:'source';id:string;version?:number}
 export default function App(){
  const [layout,setLayout]=useState<Layout>(initial),[appearance,setAppearance]=useState<Appearance>(()=>restoreAppearance(safeGet(appearanceKey))),[pinned,setPinned]=useState<View[]>(()=>{try{const a=JSON.parse(safeGet('core-ai.pins.v1')||'[]');return Array.isArray(a)?views.filter(v=>a.includes(v)):[];}catch{return [];}});
  const [session,setSession]=useState<Session|null>(null),[checking,setChecking]=useState(true),[tick,setTick]=useState(0),[palette,setPalette]=useState(false),[error,setError]=useState(''),[health,setHealth]=useState<any>(null),[context,setContext]=useState<{v:View;g:number;x:number;y:number}|null>(null),[bottomTab,setBottomTab]=useState('Activity'),[right,setRight]=useState<Right>(null),[viewport,setViewport]=useState(()=>({width:window.innerWidth,height:window.innerHeight})),[workspaceBounds,setWorkspaceBounds]=useState<{width:number;height:number}|null>(null),[mobileOpen,setMobileOpen]=useState(false),[groupsOpen,setGroupsOpen]=useState<Record<string,boolean>>({'Workspace':true,'Build & automate':false,'Manage':false});
+ const [sessionProblem,setSessionProblem]=useState(''),[sessionAttempt,setSessionAttempt]=useState(0);
  const [setupLaunches,setSetupLaunches]=useState<Record<string,{skills?:SkillSetup;task?:RunSetup;agent?:AgentHandoff}>>({});
- const [projectLocations,setProjectLocations]=useState<Record<string,ProjectLocation>>({});
+ const [resources,setResources]=useState<Record<string,ResourceLocation>>(()=>{
+  const route=readLocation(window.location.search);
+  return route.view?{[resourceKey(layout,layout.focus,route.view)]:route}:{};
+ });
+ const [creatingProjects,setCreatingProjects]=useState<Record<string,boolean>>({});
  const paneKey=(index:number)=>layout.workspace+':'+layout.paneIds[index];
  const projectKey=(index:number)=>(session?.id??session?.username??'')+'/'+paneKey(index);
- const updateProjectLocation=(index:number,location:ProjectLocation)=>setProjectLocations(current=>({...current,[projectKey(index)]:location}));
+ const at=(index:number,view:View)=>resources[resourceKey(layout,index,view)]??emptyResource;
+ function updateResource(index:number,view:View,patch:Partial<ResourceLocation>){
+  const key=resourceKey(layout,index,view);
+  setResources(current=>({...current,[key]:{...(current[key]??emptyResource),...patch}}));
+ }
+ const projectAt=(index:number):ProjectLocation=>({id:at(index,'Projects').project,section:at(index,'Projects').section,creating:!!creatingProjects[projectKey(index)]});
+ function updateProjectLocation(index:number,location:ProjectLocation){
+  setCreatingProjects(current=>({...current,[projectKey(index)]:location.creating}));
+  updateResource(index,'Projects',{project:location.id,item:'',section:location.section??''});
+ }
  const mobile=viewport.width<1000;
- const active=layout.active[layout.focus],chatFocus=layout.groups.length===1&&active==='Chat';
+ const active=layout.active[layout.focus],resource=at(layout.focus,active),chatFocus=layout.groups.length===1&&active==='Chat';
  const explorer=useRef<HTMLElement>(null),main=useRef<HTMLElement>(null);
  const drawerWasOpen=useRef(false),focusMainOnClose=useRef(false);
  const patch=(p:Partial<Layout>)=>setLayout(x=>({...x,...p}));const refresh=()=>setTick(t=>t+1);const appearancePatch=(p:Partial<Appearance>)=>setAppearance(x=>({...x,...p}));
@@ -90,15 +105,23 @@ export default function App(){
   const group=navGroups.find(group=>group.items.includes(view));
   if(group)setGroupsOpen(current=>current[group.label]?current:{...current,[group.label]:true});
  }
+ function scopedGo(view:View,project:string,item='',section='',pane=layout.focus){
+  if(view==='Projects')updateProjectLocation(pane,{id:project,creating:false,section});
+  else updateResource(pane,view,{project,item,section});
+  revealNavigation(view);
+  open(view,pane);
+ }
  function go(v:View){revealNavigation(v);const at=layout.groups[layout.focus].includes(v)?layout.focus:layout.groups.findIndex(g=>g.includes(v));open(v,at<0?layout.focus:at);}
  function launchSetup(view:'Skills'|'Tasks'|'Agents',payload:{skills:SkillSetup}|{task:RunSetup}|{agent:AgentHandoff}){
   const target=layout.groups[layout.focus].includes(view)?layout.focus:layout.groups.findIndex(group=>group.includes(view));
-  const key=projectKey(target<0?layout.focus:target);
+  const pane=resource.project?layout.focus:target<0?layout.focus:target;
+  const key=projectKey(pane);
+  if(resource.project)updateResource(pane,view,{project:resource.project,item:'',section:''});
   setSetupLaunches(current=>({...current,[key]:{...current[key],...payload}}));
-  go(view);
+  if(resource.project)open(view,pane);else go(view);
  }
  function openSetupChat(setup:RunSetup){
-  const accepted=window.dispatchEvent(new CustomEvent('core-ai-setup-chat',{cancelable:true,detail:{...setup,projectId:null}}));
+  const accepted=window.dispatchEvent(new CustomEvent('core-ai-setup-chat',{cancelable:true,detail:{...setup,projectId:resource.project||null}}));
   if(accepted)open('Chat');
   return accepted;
  }
@@ -122,7 +145,7 @@ export default function App(){
  function addChatPane(){if(layout.groups.length<4){split(layout.axis,'Chat');setMobileOpen(false);}}
  function newChat(){window.dispatchEvent(new Event('core-ai-new-chat'));open('Chat');}
  function resetLayout(){setLayout({...defaults(),workspace:layout.workspace});}
- function detach(v:View){window.open('?view='+encodeURIComponent(v)+'&detached=1','_blank','noopener,noreferrer');}
+ function detach(v:View,group=layout.focus){window.open(locationSearch(v,at(group,v),'detached=1'),'_blank','noopener,noreferrer');}
  function pin(v:View){setPinned(x=>x.includes(v)?x.filter(y=>y!==v):[...x,v]);}
  function close(v:View,g:number){
   if(pinned.includes(v))return;
@@ -132,7 +155,16 @@ export default function App(){
   setLayout(x=>closeTab(x,v,g));
  }
  function workspace(w:Layout['workspace']){if(w===layout.workspace)return;try{localStorage.setItem(key+'.'+layout.workspace,JSON.stringify(layout));}catch{setError('Workspace could not be saved.');}setLayout({...restore(safeGet(key+'.'+w)),workspace:w});setPalette(false);setMobileOpen(false);}
- useEffect(()=>{api('session').then(s=>{setCsrf(s.csrf);setSession({...s,role:s.role||'ADMIN'});}).catch(()=>setSession(null)).finally(()=>setChecking(false));},[]);
+ useEffect(()=>{
+  let alive=true;
+  setChecking(true);setSessionProblem('');
+  api('session').then(s=>{if(alive){setCsrf(s.csrf);setSession({...s,role:s.role||'ADMIN'});}}).catch(e=>{
+   if(!alive)return;
+   setSession(null);setCsrf('');
+   if(e.status!==401)setSessionProblem('The workstation could not check your session. Check the CORE-AI service or your connection, then try again.');
+  }).finally(()=>{if(alive)setChecking(false);});
+  return()=>{alive=false;};
+ },[sessionAttempt]);
  useEffect(()=>{const resize=()=>setViewport({width:window.innerWidth,height:window.innerHeight});window.addEventListener('resize',resize);return()=>window.removeEventListener('resize',resize);},[]);
  useEffect(()=>{
   if(!session||!main.current||typeof ResizeObserver==='undefined')return;
@@ -141,20 +173,26 @@ export default function App(){
   return()=>observer.disconnect();
  },[session]);
  useEffect(()=>{revealNavigation(active);},[active]);
- // Address follows the focused main view. Detached windows keep their own layout.
+ // Keep the focused pane shareable without borrowing another pane's project.
  useEffect(()=>{
-  const onPop=()=>{const v=readView(window.location.search)||'Chat';setLayout(x=>focusView(x,v));};
+  const onPop=()=>{
+   const route=readLocation(window.location.search);
+   const next=focusView(layout,route.view??'Chat');
+   updateResource(next.focus,next.active[next.focus],route);
+   if(route.view==='Projects')setCreatingProjects(current=>({...current,[projectKey(next.focus)]:false}));
+   setLayout(next);
+  };
   window.addEventListener('popstate',onPop);
   return()=>window.removeEventListener('popstate',onPop);
- },[]);
+ },[layout,session]);
  useEffect(()=>{
   if(!session)return;
-  const url=new URL(window.location.href),prior=readView(url.search);
-  if(prior===active)return;
-  url.searchParams.set('view',active);
-  if(prior)url.hash='';
-  if(prior)window.history.pushState(null,'',url);else window.history.replaceState(null,'',url);
- },[active,session]);
+  const url=new URL(window.location.href),prior=readLocation(url.search);
+  if(prior.view===active&&prior.project===resource.project&&prior.item===resource.item&&prior.section===resource.section)return;
+  url.search=locationSearch(active,resource,url.search);
+  if(prior.view!==active)url.hash='';
+  if(prior.view)window.history.pushState(null,'',url);else window.history.replaceState(null,'',url);
+ },[active,resource,session]);
  useEffect(()=>{
   if(drawerOpen)explorer.current?.querySelector('button')?.focus();
   else if(drawerWasOpen.current&&mobile){
@@ -167,7 +205,7 @@ export default function App(){
  useEffect(()=>{document.documentElement.dataset.theme=appearance.theme;document.documentElement.dataset.density=appearance.density.toLowerCase();document.documentElement.style.setProperty('--ui-size',appearance.fontSize+'px');document.documentElement.style.setProperty('--reading-size',appearance.readingSize+'px');try{localStorage.setItem(appearanceKey,JSON.stringify({...appearance,typographyVersion}));if(!detached){localStorage.setItem(key,JSON.stringify(layout));localStorage.setItem(key+'.'+layout.workspace,JSON.stringify(layout));}localStorage.setItem('core-ai.pins.v1',JSON.stringify(pinned));}catch{setError('Browser preferences could not be saved.');}},[layout,appearance,pinned]);
  useEffect(()=>{if(!session)return;let alive=true;api('overview').then(d=>{if(alive){setHealth(d);setError('');}}).catch(e=>{if(alive){setError(e.message);setHealth(null);if(e.status===401){setSession(null);setCsrf('');}}});return()=>{alive=false;};},[tick,session]);
  useEffect(()=>{if(!session)return;const id=setInterval(()=>{if(document.visibilityState!=='hidden')refresh();},5000);return()=>clearInterval(id);},[session]);
- useEffect(()=>{const artifact=(e:Event)=>{if(guardInspector()){setRight({kind:'artifact',id:(e as CustomEvent).detail.id});setLayout(x=>({...x,right:true,maximized:false,rightWidth:Math.max(x.rightWidth,560)}));}},source=(e:Event)=>{if(guardInspector()){setRight({kind:'source',id:(e as CustomEvent).detail.id,version:(e as CustomEvent).detail.version});setLayout(x=>({...x,right:true,maximized:false,rightWidth:Math.max(x.rightWidth,420)}));}},chat=()=>open('Chat'),goto=(e:Event)=>{const v=(e as CustomEvent).detail.view;if(views.includes(v))go(v);};
+ useEffect(()=>{const artifact=(e:Event)=>{if(guardInspector()){setRight({kind:'artifact',id:(e as CustomEvent).detail.id});setLayout(x=>({...x,right:true,maximized:false,rightWidth:Math.max(x.rightWidth,560)}));}},source=(e:Event)=>{if(guardInspector()){setRight({kind:'source',id:(e as CustomEvent).detail.id,version:(e as CustomEvent).detail.version});setLayout(x=>({...x,right:true,maximized:false,rightWidth:Math.max(x.rightWidth,420)}));}},chat=()=>open('Chat'),goto=(e:Event)=>{const {view,project,item,section}=(e as CustomEvent).detail;if(views.includes(view)){if(project)scopedGo(view,project,item,section);else go(view);}};
   window.addEventListener('core-ai-artifact',artifact);window.addEventListener('core-ai-source',source);window.addEventListener('core-ai-open-chat',chat);window.addEventListener('core-ai-project-chat',chat);window.addEventListener('core-ai-goto',goto);
   return()=>{window.removeEventListener('core-ai-artifact',artifact);window.removeEventListener('core-ai-source',source);window.removeEventListener('core-ai-open-chat',chat);window.removeEventListener('core-ai-project-chat',chat);window.removeEventListener('core-ai-goto',goto);};});
  const commands:Command[]=[...views.map(v=>({section:'Go to',label:title(v),run:()=>go(v)})),...(['Build','Research','Operations'] as const).map(w=>({section:'Workspace',label:w+' workspace',run:()=>workspace(w)})),
@@ -192,6 +230,7 @@ export default function App(){
   {section:'Help',label:'Capabilities and implementation status',run:()=>go('Capabilities')}];
  useEffect(()=>{const on=(e:KeyboardEvent)=>{const mod=e.ctrlKey||e.metaKey;if(e.key==='Escape'){setPalette(false);setContext(null);setMobileOpen(false);}if(mod&&e.key.toLowerCase()==='k'){e.preventDefault();setPalette(x=>!x);return;}if(mod&&e.shiftKey&&e.key.toLowerCase()==='o'){e.preventDefault();newChat();return;}if(e.target instanceof Element&&e.target.closest('input,textarea,select,[contenteditable]'))return;if(mod&&e.key.toLowerCase()==='b'){e.preventDefault();toggleSidebar();}if(mod&&e.key.toLowerCase()==='j'){e.preventDefault();patch({bottom:!layout.bottom});}if(mod&&e.key==='\\'){e.preventDefault();split();}if(mod&&['1','2','3','4'].includes(e.key)){e.preventDefault();const focus=+e.key-1;if(focus<layout.groups.length)patch({focus});}};window.addEventListener('keydown',on);return()=>window.removeEventListener('keydown',on);},[layout,mobile,mobileOpen]);
  if(checking)return <div className="login"><div className="login-loading">Connecting to CORE-AI…</div></div>;
+ if(sessionProblem&&!session)return <main className="login"><div className="box settings-content"><h1>Workstation unavailable</h1><ErrorNote error={sessionProblem}/><button className="primary" onClick={()=>setSessionAttempt(value=>value+1)}>Retry connection</button></div></main>;
  if(!session)return <Login done={s=>{setCsrf(s.csrf);setSession({...s,role:s.role||'ADMIN'});refresh();}}/>;
  const worker=health?.worker?.online;
  const navigation=<nav className="workspace-navigation" aria-label="Workspace navigation">
@@ -210,7 +249,7 @@ export default function App(){
     })}</div>
    </section>
    {group.label==='Workspace'&&<ProjectNavigation tick={tick} canCreate={session.role!=='VIEWER'}
-    selected={active==='Projects'?projectLocations[projectKey(layout.focus)]??projectDirectory:undefined} open={goProject}/>}
+    selected={active==='Projects'?projectAt(layout.focus):undefined} open={goProject}/>}
    </Fragment>;
   })}
  </nav>;
@@ -232,10 +271,10 @@ export default function App(){
     </aside>
     {!mobile&&<ResizeHandle label="Explorer width" value={layout.leftWidth} min={200} max={380} change={leftWidth=>patch({leftWidth})}/>}
    </>}
-  <main className="workspace-main" ref={main} tabIndex={-1}>{(!chatFocus||layout.groups[0].length>1)&&<div className="workspace-toolbar"><span>{layout.workspace} <span className="muted">/ {title(active)}</span></span><MenuBar commands={commands}/><div className="actions"><button onClick={()=>split()}>Split</button><button onClick={toggleRight}>Inspector</button><button onClick={()=>patch({bottom:!layout.bottom})}>Activity</button><button onClick={refresh}>Refresh</button></div></div>}{singlePane&&<div className="mobile-pane-switch"><label>Pane<select aria-label="Switch chat pane" value={layout.focus} onChange={e=>patch({focus:+e.target.value})}>{layout.active.map((view,index)=><option key={layout.paneIds[index]} value={index}>{index+1} · {title(view)}</option>)}</select></label></div>}<div className="groups" style={{flexDirection:singlePane?'column':layout.axis}}>{layout.groups.map((group,g)=>layout.maximized&&g!==layout.focus?null:<section className={'group '+(g===layout.focus?'focused':'')} hidden={singlePane&&g!==layout.focus} key={paneKey(g)} onFocusCapture={()=>{if(g!==layout.focus)patch({focus:g});}} onPointerDown={()=>{if(g!==layout.focus)patch({focus:g});}}>{(group.length>1||layout.groups.length>1)&&<div className="tabs" role="tablist" aria-label={'Group '+(g+1)}>{group.map(v=><div className={'tab '+(layout.active[g]===v?'active':'')} key={v} onContextMenu={e=>{e.preventDefault();setContext({v,g,x:Math.min(e.clientX,window.innerWidth-245),y:Math.min(e.clientY,window.innerHeight-255)});}}><button role="tab" id={'tab-'+g+'-'+v} aria-controls={'panel-'+g+'-'+v} aria-selected={layout.active[g]===v} onClick={()=>open(v,g)}>{pinned.includes(v)?'◆ ':''}{v==='Chat'&&layout.groups.length>1?'Chat '+(g+1):title(v)}</button><button aria-label={(pinned.includes(v)?'Unpin ':'Close ')+title(v)} onClick={()=>pinned.includes(v)?pin(v):close(v,g)}><X size={11}/></button></div>)}<div className="tab-tools"><button aria-label="Maximize group" onClick={()=>patch({focus:g,maximized:!layout.maximized})}><Maximize2 size={12}/></button><button aria-label="Detach active panel" onClick={()=>detach(layout.active[g])}><ExternalLink size={12}/></button></div></div>}{group.map(v=><div className="view" id={'panel-'+g+'-'+v} role="tabpanel" aria-label={title(v)} hidden={v!==layout.active[g]} key={v}><Boundary><ChatPane name={paneKey(g)} enabled={v==='Chat'}><Module setupLaunch={setupLaunches[projectKey(g)]} launchSetup={launchSetup} openSetupChat={openSetupChat} projectLocation={projectLocations[projectKey(g)]??projectDirectory} changeProjectLocation={location=>updateProjectLocation(g,location)} view={v} visible={v===layout.active[g]&&(!singlePane||g===layout.focus)} tick={tick} refresh={refresh} go={go} appearance={appearance} changeAppearance={appearancePatch}/></ChatPane></Boundary></div>)}</section>)}</div>{layout.bottom&&!layout.maximized&&<><ResizeHandle label="Activity height" value={layout.bottomHeight} min={100} max={400} horizontal reverse change={bottomHeight=>patch({bottomHeight})}/><section className="bottom" style={{height:layout.bottomHeight}}><div className="bottom-tabs">{['Activity','Runtime'].map(t=><button key={t} className={bottomTab===t?'active':''} onClick={()=>setBottomTab(t)}>{t}</button>)}<button className="push" aria-label="Close activity" onClick={()=>patch({bottom:false})}><X size={12}/></button></div>{bottomTab==='Activity'?<ActivityPanel tick={tick}/>:<div className="runtime-log"><p>API: {health?'Connected':'Unavailable'} · Worker: {worker?'Online':'Unavailable'}</p><p>Provider: {health?.inference.endpoint??'—'} · Default model: {health?.inference.model??'—'}</p><p>Independent CORE-AI services · diagnostics: ./core-ai doctor</p></div>}</section></>}</main>
+  <main className="workspace-main" ref={main} tabIndex={-1}>{(!chatFocus||layout.groups[0].length>1)&&<div className="workspace-toolbar"><span>{layout.workspace} <span className="muted">/ {title(active)}</span></span><MenuBar commands={commands}/><div className="actions"><button onClick={()=>split()}>Split</button><button onClick={toggleRight}>Inspector</button><button onClick={()=>patch({bottom:!layout.bottom})}>Activity</button><button onClick={refresh}>Refresh</button></div></div>}{singlePane&&<div className="mobile-pane-switch"><label>Pane<select aria-label="Switch chat pane" value={layout.focus} onChange={e=>patch({focus:+e.target.value})}>{layout.active.map((view,index)=><option key={layout.paneIds[index]} value={index}>{index+1} · {title(view)}</option>)}</select></label></div>}<div className="groups" style={{flexDirection:singlePane?'column':layout.axis}}>{layout.groups.map((group,g)=>layout.maximized&&g!==layout.focus?null:<section className={'group '+(g===layout.focus?'focused':'')} hidden={singlePane&&g!==layout.focus} key={paneKey(g)} onFocusCapture={()=>{if(g!==layout.focus)patch({focus:g});}} onPointerDown={()=>{if(g!==layout.focus)patch({focus:g});}}>{(group.length>1||layout.groups.length>1)&&<div className="tabs" role="tablist" aria-label={'Group '+(g+1)}>{group.map(v=><div className={'tab '+(layout.active[g]===v?'active':'')} key={v} onContextMenu={e=>{e.preventDefault();setContext({v,g,x:Math.min(e.clientX,window.innerWidth-245),y:Math.min(e.clientY,window.innerHeight-255)});}}><button role="tab" id={'tab-'+g+'-'+v} aria-controls={'panel-'+g+'-'+v} aria-selected={layout.active[g]===v} onClick={()=>open(v,g)}>{pinned.includes(v)?'◆ ':''}{v==='Chat'&&layout.groups.length>1?'Chat '+(g+1):title(v)}</button><button aria-label={(pinned.includes(v)?'Unpin ':'Close ')+title(v)} onClick={()=>pinned.includes(v)?pin(v):close(v,g)}><X size={11}/></button></div>)}<div className="tab-tools"><button aria-label="Maximize group" onClick={()=>patch({focus:g,maximized:!layout.maximized})}><Maximize2 size={12}/></button><button aria-label="Detach active panel" onClick={()=>detach(layout.active[g])}><ExternalLink size={12}/></button></div></div>}{group.map(v=><div className="view" id={'panel-'+g+'-'+v} role="tabpanel" aria-label={title(v)} hidden={v!==layout.active[g]} key={v}><Boundary><ChatPane name={paneKey(g)} enabled={v==='Chat'}><Module setupLaunch={setupLaunches[projectKey(g)]} launchSetup={launchSetup} openSetupChat={openSetupChat} projectLocation={projectAt(g)} changeProjectLocation={location=>updateProjectLocation(g,location)} resource={at(g,v)} changeResource={patch=>updateResource(g,v,patch)} backToProject={v!=='Projects'&&at(g,v).project?()=>scopedGo('Projects',at(g,v).project,'','settings',g):undefined} view={v} visible={v===layout.active[g]&&(!singlePane||g===layout.focus)} tick={tick} refresh={refresh} go={go} appearance={appearance} changeAppearance={appearancePatch}/></ChatPane></Boundary></div>)}</section>)}</div>{layout.bottom&&!layout.maximized&&<><ResizeHandle label="Activity height" value={layout.bottomHeight} min={100} max={400} horizontal reverse change={bottomHeight=>patch({bottomHeight})}/><section className="bottom" style={{height:layout.bottomHeight}}><div className="bottom-tabs">{['Activity','Runtime'].map(t=><button key={t} className={bottomTab===t?'active':''} onClick={()=>setBottomTab(t)}>{t}</button>)}<button className="push" aria-label="Close activity" onClick={()=>patch({bottom:false})}><X size={12}/></button></div>{bottomTab==='Activity'?<ActivityPanel tick={tick}/>:<div className="runtime-log"><p>API: {health?'Connected':'Unavailable'} · Worker: {worker?'Online':'Unavailable'}</p><p>Provider: {health?.inference.endpoint??'—'} · Default model: {health?.inference.model??'—'}</p><p>Independent CORE-AI services · diagnostics: ./core-ai doctor</p></div>}</section></>}</main>
   {layout.right&&!layout.maximized&&<><ResizeHandle label="Inspector width" value={layout.rightWidth} min={300} max={1000} reverse change={rightWidth=>patch({rightWidth})}/><aside className={'inspector '+(right?'editor-inspector':'')} style={{width:layout.rightWidth}}>{right?.kind==='artifact'?<ArtifactEditor key={right.id} id={right.id} close={closeRight} changed={refresh}/>:right?.kind==='source'?<SourceInspector key={right.id+':'+right.version} id={right.id} initialVersion={right.version} close={closeRight}/>:<><div className="editor-heading"><b>Context</b><button aria-label="Close inspector" onClick={closeRight}><X size={14}/></button></div><Inspector view={active} tick={tick}/></>}</aside></>}</div>
   {appearance.status&&<footer className="status-bar"><span>CORE-AI</span><span>{layout.workspace}</span><span>{health?'Connected':'Connection unavailable'}</span><span>{worker?'Local worker online':'Worker offline'}</span><span className="push">{health?.release??'—'} · Self-hosted</span><button onClick={()=>go('Settings')}>{appearance.theme}</button></footer>}
-  {palette&&<CommandPalette commands={commands} dismiss={()=>setPalette(false)}/>}{context&&<div className="context-overlay" onPointerDown={()=>setContext(null)}><div className="tab-context" style={{left:context.x,top:context.y}} onPointerDown={e=>e.stopPropagation()}>{[[pinned.includes(context.v)?'Unpin':'Pin',()=>pin(context.v)],['Open alone',()=>alone(context.v,context.g)],['Open in new window',()=>detach(context.v)],['Close',()=>close(context.v,context.g)]].map(([label,run])=><button key={label as string} onClick={()=>{(run as ()=>void)();setContext(null);}}>{label as string}</button>)}</div></div>}
+  {palette&&<CommandPalette commands={commands} dismiss={()=>setPalette(false)}/>}{context&&<div className="context-overlay" onPointerDown={()=>setContext(null)}><div className="tab-context" style={{left:context.x,top:context.y}} onPointerDown={e=>e.stopPropagation()}>{[[pinned.includes(context.v)?'Unpin':'Pin',()=>pin(context.v)],['Open alone',()=>alone(context.v,context.g)],['Open in new window',()=>detach(context.v,context.g)],['Close',()=>close(context.v,context.g)]].map(([label,run])=><button key={label as string} onClick={()=>{(run as ()=>void)();setContext(null);}}>{label as string}</button>)}</div></div>}
  </div></ChatProvider></SessionProvider>;
 }
 function Login({done}:{done:(s:Session)=>void}){const [error,setError]=useState(''),[busy,setBusy]=useState(false);return <main className="login"><form onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget);setBusy(true);try{done(await api('session','POST',Object.fromEntries(f)));}catch(e){setError((e as Error).message);}finally{setBusy(false);}}}><div className="login-brand"><MessageSquare size={24}/><b>CORE-AI</b></div><h1>Your private AI workspace</h1><p>Conversations, knowledge and professional work in one place.</p><ErrorNote error={error}/><label>Username<input name="username" autoComplete="username" required maxLength={64}/></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={256}/></label><button className="primary" disabled={busy}>{busy?'Signing in…':'Sign in'}</button><small>Self-hosted · Independent by design</small></form></main>;}

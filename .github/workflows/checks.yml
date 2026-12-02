@@ -18,6 +18,8 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
       CORE_AI_DATABASE_URL: postgresql://core_ai_test:core_ai_ci_only@127.0.0.1:55434/core_ai_test
+      CORE_AI_TEST_BROKER_DB: postgresql://core_ai_test:core_ai_ci_only@127.0.0.1:55434/core_ai_broker_fixture
+      CORE_AI_TEST_SKILLS_DB: postgresql://core_ai_test:core_ai_ci_only@127.0.0.1:55434/core_ai_skills_fixture
       CORE_AI_ORIGIN: http://testserver
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +32,11 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: python -m pip install -e './backend[test]'
-      - run: python -m pytest backend/tests tests -q
+      - name: Provision disposable broker and skills test databases
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U core_ai_test core_ai_broker_fixture
+          docker exec "${{ job.services.postgres.id }}" createdb -U core_ai_test core_ai_skills_fixture
+      - run: python -m pytest backend/tests tests -q -rs
       - run: npm ci --prefix ui && npm audit --prefix ui --omit=dev && npm run build --prefix ui && npm test --prefix ui
       - run: bash -n core-ai scripts/*.sh
       - run: sudo apt-get update && sudo apt-get install -y caddy

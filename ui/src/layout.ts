@@ -33,3 +33,20 @@ export function readView(search:string):View|null{
  const v=new URLSearchParams(search).get('view');
  return views.includes(v as View)?v as View:null;
 }
+
+export type ResourceLocation={project:string;item:string;section:string};
+export const emptyResource:ResourceLocation={project:'',item:'',section:''};
+function routeToken(value:string|null){return value&&/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(value)?value:'';}
+export function readLocation(search:string):ResourceLocation&{view:View|null}{
+ const params=new URLSearchParams(search);
+ return {view:readView(search),project:routeToken(params.get('project')),item:routeToken(params.get('item')),section:routeToken(params.get('section'))};
+}
+export function locationSearch(view:View,location:ResourceLocation,base=''){
+ const params=new URLSearchParams(base);
+ params.set('view',view);
+ for(const key of ['project','item','section'] as const){
+  const value=routeToken(location[key]);
+  if(value)params.set(key,value);else params.delete(key);
+ }
+ return '?'+params.toString();
+}

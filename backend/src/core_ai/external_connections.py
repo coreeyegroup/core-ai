@@ -1,5 +1,6 @@
 """Administrator-managed HTTPS connections with bounded, explicit execution."""
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -8,6 +9,7 @@ import socket
 import time
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
@@ -17,7 +19,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from psycopg.types.json import Jsonb
 
 from . import access, auth, db, key_storage
@@ -581,6 +583,11 @@ def start_analysis(ident: uuid.UUID, body: AnalysisTask, user: User):
     missing = [key for key in keys if key not in covered]
     if missing:
         raise HTTPException(422, 'Upstox did not return quotes for: ' + ', '.join(missing))
+    collected_at = datetime.now(timezone.utc)
+    quote_evidence = {item['instrument_token']: {'last_trade_time': item.get('last_trade_time'),
+                                                    'timestamp': item.get('timestamp')}
+                      for item in quotes['data'].values() if isinstance(item, dict)
+                      and item.get('instrument_token') in keys}
     datasets = {'quotes': quotes['data']}
     saved = {entry['name']: entry for entry in row['requests']}
     for name in dict.fromkeys(body.saved_request_names):
@@ -618,9 +625,10 @@ def start_analysis(ident: uuid.UUID, body: AnalysisTask, user: User):
             children.append(runs.enqueue(conn, project_id=body.project_id, agent=specialist, prompt=prompt,
                                          model=models.config()['model'], user_id=user['id']))
         conn.execute('''INSERT INTO broker_analysis_tasks
-            (run_id,connection_id,connection_version,instruments,specialists,lead_agent)
-            VALUES (%s,%s,%s,%s,%s,%s)''', (task, ident, row['version'], keys, children, body.agent_id))
-    return {'id': task}
+            (run_id,connection_id,connection_version,instruments,specialists,lead_agent,collected_at,quote_evidence)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)''', (task, ident, row['version'], keys, children, body.agent_id,
+                                                                           collected_at, Jsonb(quote_evidence)))
+    return {'id': task, 'collected_at': collected_at}
 
 
 @router.post('/{ident}/analysis/{task_id}/review')
@@ -655,9 +663,64 @@ def review_analysis(ident: uuid.UUID, task_id: uuid.UUID, user: User):
         return {'status':'Master review queued', 'output':None}
 
 
-class LiveLimitOrder(BaseModel):
+class BrokerExecutionPolicy(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    account_id: str = Field(min_length=1, max_length=80)
+    instruments: list[Annotated[str, Field(pattern=r'^[A-Z][A-Z0-9_]+\|[A-Za-z0-9 ._&-]{1,100}$')]] = Field(
+        min_length=1, max_length=100)
+    max_quantity: int = Field(gt=0, le=2_147_483_647, strict=True)
+    max_order_notional: Decimal = Field(gt=0, max_digits=16, decimal_places=4)
+    max_daily_notional: Decimal = Field(gt=0, max_digits=16, decimal_places=4)
+    max_price_deviation_bps: int = Field(gt=0, le=1_000, strict=True)
+    max_quote_age_seconds: int = Field(gt=0, le=60, strict=True)
+    max_analysis_age_seconds: int = Field(gt=0, le=3_600, strict=True)
+    require_independent_approval: bool = Field(default=True, strict=True)
+
+
+def broker_policy(ident):
+    raw = os.getenv('CORE_AI_UPSTOX_LIVE_POLICY', '')
+    if not raw:
+        return None
+    try:
+        policies = json.loads(raw, parse_constant=reject_json_constant)
+        if not isinstance(policies, dict):
+            raise ValueError
+        if str(ident) in policies:
+            return BrokerExecutionPolicy.model_validate(policies[str(ident)])
+    except (ValueError, ValidationError, RecursionError):
+        raise HTTPException(503, 'The workstation Upstox live execution policy is invalid.') from None
+    return None
+
+
+def require_broker_policy(ident):
+    policy = broker_policy(ident)
+    if not policy:
+        raise HTTPException(403, 'Live Upstox execution is disabled for this connection.')
+    return policy
+
+
+def fingerprint(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@router.get('/{ident}/orders/policy')
+def order_policy(ident: uuid.UUID, user: User):
+    access.admin(user)
+    row = db.query("SELECT paused FROM external_api_connections WHERE id=%s AND provider='upstox'", (ident,), one=True)
+    if not row:
+        raise HTTPException(404, 'Upstox connection unavailable.')
+    policy = broker_policy(ident)
+    return {'enabled': bool(policy and not row['paused']),
+            'require_independent_approval': bool(policy and policy.require_independent_approval)}
+
+
+class OrderLookup(BaseModel):
     run_id: uuid.UUID
-    instrument: str = Field(max_length=130)
+    instrument: str = Field(min_length=1, max_length=130)
+
+
+class LiveLimitOrder(OrderLookup):
     account_id: str = Field(min_length=1, max_length=80)
     side: Literal['BUY', 'SELL']
     product: Literal['I', 'D']
@@ -666,17 +729,151 @@ class LiveLimitOrder(BaseModel):
     confirmed: Literal[True]
 
 
+class OrderApproval(OrderLookup):
+    intent_hash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    confirmed: Literal[True]
+
+
+def fresh_quote(evidence, now, max_age):
+    try:
+        traded = evidence['last_trade_time']
+        if type(traded) not in (str, int) or not re.fullmatch(r'[0-9]{13}', str(traded)):
+            return False
+        quoted = datetime.fromisoformat(evidence['timestamp'])
+        if quoted.tzinfo is None:
+            return False
+        quote_age = (now - quoted).total_seconds()
+        trade_age = now.timestamp() - int(traded) / 1_000
+        return -5 <= quote_age <= max_age and -5 <= trade_age <= max_age
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def broker_account(token):
+    _, profile = send(httpx.URL('https://api.upstox.com/v2/user/profile'), 'GET',
+                      request_headers('bearer', '', token), token, None)
+    data = profile.get('data') if isinstance(profile, dict) else None
+    return data.get('user_id') if isinstance(data, dict) else None
+
+
+def verify_order_quote(token, body, policy):
+    url = httpx.URL('https://api.upstox.com/v3/market-quote/quotes', params={'instrument_key': body.instrument})
+    try:
+        _, response = send(url, 'GET', request_headers('bearer', '', token), token, None)
+    except UpstreamError:
+        raise HTTPException(502, 'Could not verify a current Upstox quote.') from None
+    data = response.get('data') if isinstance(response, dict) else None
+    matching = [item for item in data.values() if isinstance(item, dict) and item.get('instrument_token') == body.instrument
+                ] if isinstance(data, dict) else []
+    if len(matching) != 1 or not fresh_quote(matching[0], datetime.now(timezone.utc), policy.max_quote_age_seconds):
+        raise HTTPException(409, 'Upstox quote is stale, missing, or ambiguous.')
+    last_price = matching[0].get('last_price')
+    if type(last_price) not in (int, float) or last_price <= 0:
+        raise HTTPException(409, 'Upstox did not return a valid last price.')
+    reference = Decimal(str(last_price))
+    if not reference.is_finite() or abs(Decimal(str(body.price)) - reference) * 10_000 > reference * policy.max_price_deviation_bps:
+        raise HTTPException(409, 'The limit price exceeds the approved deviation from the latest trade.')
+
+
+def order_result(row):
+    return {'status': row['status'], 'broker_order_id': row['broker_order_id'], 'intent_hash': row['intent_hash']}
+
+
+def order_payload(body):
+    return dict(instrument_token=body.instrument, transaction_type=body.side, product=body.product,
+                quantity=body.quantity, price=body.price, order_type='LIMIT', validity='DAY',
+                trigger_price=0, disclosed_quantity=0, is_amo=False, slice=False,
+                tag=uuid.uuid5(body.run_id, body.instrument).hex[:20])
+
+
+def load_order(conn, ident, body, user):
+    row = conn.execute('''SELECT o.*,t.connection_version,r.project_id,c.version,c.paused,c.secret
+        FROM broker_order_submissions o JOIN broker_analysis_tasks t USING(run_id)
+        JOIN runs r ON r.id=t.run_id JOIN external_api_connections c ON c.id=t.connection_id
+        WHERE c.id=%s AND c.provider='upstox' AND o.run_id=%s AND o.instrument=%s FOR UPDATE OF o''',
+        (ident, body.run_id, body.instrument)).fetchone()
+    if not row:
+        raise HTTPException(404, 'Order intent unavailable.')
+    access.project(conn, user, row['project_id'], False)
+    return row
+
+
+@router.get('/{ident}/orders/approvals')
+def pending_orders(ident: uuid.UUID, user: User):
+    access.admin(user)
+    policy = broker_policy(ident)
+    if not policy or not policy.require_independent_approval:
+        return []
+    return db.query('''SELECT o.run_id,o.instrument,o.account_id,o.payload,o.intent_hash,o.created_at,
+                        o.submitted_by <> %s AS can_approve
+        FROM broker_order_submissions o JOIN broker_analysis_tasks t USING(run_id)
+        JOIN external_api_connections c ON c.id=t.connection_id
+        JOIN runs r ON r.id=t.run_id JOIN projects p ON p.id=r.project_id
+        WHERE c.id=%s AND c.provider='upstox' AND c.version=t.connection_version AND NOT c.paused
+          AND p.deleted_at IS NULL AND p.archived_at IS NULL
+          AND o.status='AWAITING_APPROVAL' AND o.policy_hash=%s AND o.account_id=%s
+          AND t.collected_at >= now() - %s * interval '1 second'
+        ORDER BY o.created_at DESC LIMIT 100''',
+        (user['id'], ident, fingerprint(policy.model_dump(mode='json')), policy.account_id, policy.max_analysis_age_seconds))
+
+
+@router.post('/{ident}/orders/approve')
+def approve_limit(ident: uuid.UUID, body: OrderApproval, user: User):
+    access.admin(user)
+    policy = require_broker_policy(ident)
+    with db.connect() as conn:
+        row = load_order(conn, ident, body, user)
+        access.project(conn, user, row['project_id'], True)
+        if row['submitted_by'] == user['id']:
+            raise HTTPException(409, 'A separate administrator must approve this order intent.')
+        if (row['intent_hash'] != body.intent_hash or row['policy_hash'] != fingerprint(policy.model_dump(mode='json'))
+                or row['version'] != row['connection_version'] or row['paused']):
+            raise HTTPException(409, 'The order intent, connection, or execution policy changed.')
+        if row['status'] == 'APPROVED' and row['approved_by'] == user['id']:
+            return order_result(row)
+        if row['status'] != 'AWAITING_APPROVAL':
+            raise HTTPException(409, 'The intent is not awaiting approval.')
+        approved = conn.execute('''UPDATE broker_order_submissions
+            SET status='APPROVED',approved_by=%s,approved_at=now() WHERE run_id=%s AND instrument=%s RETURNING *''',
+            (user['id'], body.run_id, body.instrument)).fetchone()
+        db.event('broker_order.approved', user['id'], {'intent_hash':body.intent_hash}, run_id=body.run_id, conn=conn)
+        return order_result(approved)
+
+
 @router.post('/{ident}/orders/live')
 def submit_live_limit(ident: uuid.UUID, body: LiveLimitOrder, user: User):
     access.admin(user)
+    policy = require_broker_policy(ident)
+    account = body.account_id.strip()
+    if account != policy.account_id or body.instrument not in policy.instruments:
+        raise HTTPException(403, 'The instrument or approved account does not match the execution policy.')
+    notional = body.quantity * Decimal(str(body.price))
+    if body.quantity > policy.max_quantity:
+        raise HTTPException(409, 'Order quantity exceeds the execution policy.')
+    if notional > policy.max_order_notional:
+        raise HTTPException(409, 'Order notional exceeds the execution policy.')
+    payload = order_payload(body)
+    intent_hash = fingerprint({'account_id': account, 'payload': payload})
+    policy_hash = fingerprint(policy.model_dump(mode='json'))
     with db.connect() as conn:
-        task = conn.execute("""SELECT t.*, r.project_id, r.requested_by, r.status, c.secret,c.paused,c.version
+        task = conn.execute("""SELECT t.*,r.project_id,r.requested_by,r.status,c.secret,c.paused,c.version
             FROM broker_analysis_tasks t JOIN runs r ON r.id=t.run_id JOIN external_api_connections c
-            ON c.id=t.connection_id WHERE t.run_id=%s AND c.id=%s AND c.provider='upstox' FOR SHARE""",
-            (body.run_id, ident)).fetchone()
+            ON c.id=t.connection_id WHERE t.run_id=%s AND c.id=%s AND c.provider='upstox'
+            FOR SHARE OF c""", (body.run_id, ident)).fetchone()
         if not task or task['requested_by'] != user['id']:
             raise HTTPException(404, 'Analysis task unavailable.')
         access.project(conn, user, task['project_id'], True)
+        existing = conn.execute('SELECT * FROM broker_order_submissions WHERE run_id=%s AND instrument=%s FOR UPDATE',
+                                (body.run_id, body.instrument)).fetchone()
+        if existing:
+            if existing['intent_hash'] != intent_hash:
+                raise HTTPException(409, 'A different order intent already exists. Check its broker status.')
+            if existing['status'] not in ('AWAITING_APPROVAL', 'APPROVED'):
+                return order_result(existing)
+            if existing['policy_hash'] != policy_hash:
+                raise HTTPException(409, 'Execution policy changed. Start a fresh analysis and order intent.')
+            if existing['status'] == 'AWAITING_APPROVAL':
+                return order_result(existing)
         if (task['status'] != 'SUCCEEDED' or body.instrument not in task['instruments'] or task['paused']
                 or task['version'] != task['connection_version'] or not task['secret']):
             raise HTTPException(409, 'Review a completed analysis for this active connection and instrument.')
@@ -684,67 +881,137 @@ def submit_live_limit(ident: uuid.UUID, body: LiveLimitOrder, user: User):
             synthesis = conn.execute('SELECT status FROM runs WHERE id=%s', (task['synthesis_id'],)).fetchone()
             if not synthesis or synthesis['status'] != 'SUCCEEDED':
                 raise HTTPException(409, 'Complete the master review first.')
+        collected_at = task['collected_at']
+        if (not collected_at or (datetime.now(timezone.utc) - collected_at).total_seconds() > policy.max_analysis_age_seconds
+                or not fresh_quote(task['quote_evidence'].get(body.instrument, {}), collected_at, policy.max_quote_age_seconds)):
+            raise HTTPException(409, 'Analysis quotes are stale or lack market timestamps. Start a fresh analysis.')
         token = decrypt(ident, task['secret'])
         try:
-            _, profile = send(httpx.URL('https://api.upstox.com/v2/user/profile'), 'GET',
-                              request_headers('bearer', '', token), token, None)
+            actual_account = broker_account(token)
         except UpstreamError:
             raise HTTPException(502, 'Could not verify the Upstox account.') from None
-        if not isinstance(profile, dict) or (profile.get('data') or {}).get('user_id') != body.account_id.strip():
+        if actual_account != account:
             raise HTTPException(409, 'The confirmed Upstox account does not match this session.')
-        payload = dict(instrument_token=body.instrument, transaction_type=body.side, product=body.product,
-                       quantity=body.quantity, price=body.price, order_type='LIMIT', validity='DAY',
-                       trigger_price=0, disclosed_quantity=0, is_amo=False, slice=False,
-                       tag=uuid.uuid5(body.run_id, body.instrument).hex[:20])
-        reservation = conn.execute("""INSERT INTO broker_order_submissions
-            (run_id,instrument,submitted_by,payload,status) VALUES (%s,%s,%s,%s,'PENDING_RECONCILIATION')
-            ON CONFLICT DO NOTHING RETURNING run_id""", (body.run_id, body.instrument,user['id'], Jsonb(payload))).fetchone()
-        if not reservation:
-            return conn.execute('SELECT status,broker_order_id FROM broker_order_submissions WHERE run_id=%s AND instrument=%s',
-                                (body.run_id,body.instrument)).fetchone()
-    headers = request_headers('bearer','',token)
-    headers['Content-Type'] = 'application/json'
-    status, ticket = 'PENDING_RECONCILIATION', None
-    try:
-        _, result = send(httpx.URL('https://api-hft.upstox.com/v3/order/place'), 'POST', headers,
-                         token, json.dumps(payload).encode())
-        ids = result.get('data', {}).get('order_ids', []) if isinstance(result, dict) else []
-        if isinstance(ids,list) and len(ids)==1 and isinstance(ids[0],str) and ids[0]:
-            status, ticket = 'SUBMITTED', ids[0]
-    except UpstreamError:
-        pass
+        verify_order_quote(token, body, policy)
+        if not existing and policy.require_independent_approval:
+            waiting = conn.execute('''INSERT INTO broker_order_submissions
+                (run_id,instrument,submitted_by,payload,status,account_id,intent_hash,policy_hash,notional)
+                VALUES (%s,%s,%s,%s,'AWAITING_APPROVAL',%s,%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING *''',
+                (body.run_id, body.instrument, user['id'], Jsonb(payload), account, intent_hash, policy_hash, notional)).fetchone()
+            if not waiting:
+                raise HTTPException(409, 'Another request created this order intent. Check its status.')
+            db.event('broker_order.review_requested', user['id'], {'intent_hash':intent_hash}, run_id=body.run_id, conn=conn)
+            return order_result(waiting)
+
+        # All connections for the same account share the rolling reservation budget.
+        conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 847301))', (account,))
+        consumed = conn.execute('''SELECT coalesce(sum(notional),0) AS total FROM broker_order_submissions
+            WHERE account_id=%s AND submitted_at >= now()-interval '24 hours' AND status <> 'NOT_SENT' ''',
+            (account,)).fetchone()['total']
+        if consumed + notional > policy.max_daily_notional:
+            raise HTTPException(409, 'The account order notional budget is exhausted.')
+        if existing:
+            reserved = conn.execute('''UPDATE broker_order_submissions SET status='PENDING_RECONCILIATION',submitted_at=now()
+                WHERE run_id=%s AND instrument=%s RETURNING *''', (body.run_id, body.instrument)).fetchone()
+        else:
+            reserved = conn.execute('''INSERT INTO broker_order_submissions
+                (run_id,instrument,submitted_by,payload,status,account_id,intent_hash,policy_hash,notional,submitted_at)
+                VALUES (%s,%s,%s,%s,'PENDING_RECONCILIATION',%s,%s,%s,%s,now())
+                ON CONFLICT DO NOTHING RETURNING *''',
+                (body.run_id, body.instrument, user['id'], Jsonb(payload), account, intent_hash, policy_hash, notional)).fetchone()
+        if not reserved:
+            raise HTTPException(409, 'Another request reserved this order intent. Check its status.')
+        db.event('broker_order.reserved', user['id'], {'intent_hash':intent_hash}, run_id=body.run_id, conn=conn)
+
+    # The reservation commits before sending. A process crash or lost acknowledgement leaves it reconcilable by tag.
     with db.connect() as conn:
-        conn.execute('UPDATE broker_order_submissions SET status=%s,broker_order_id=%s WHERE run_id=%s AND instrument=%s',
-                     (status,ticket,body.run_id,body.instrument))
-    return {'status':status,'broker_order_id':ticket}
+        current = conn.execute('SELECT version,paused FROM external_api_connections WHERE id=%s FOR SHARE', (ident,)).fetchone()
+        maker = conn.execute('SELECT role,enabled FROM users WHERE id=%s FOR SHARE', (user['id'],)).fetchone()
+        checker = (conn.execute('SELECT role,enabled FROM users WHERE id=%s FOR SHARE', (reserved['approved_by'],)).fetchone()
+                   if policy.require_independent_approval else None)
+        project = conn.execute('SELECT archived_at,deleted_at FROM projects WHERE id=%s FOR SHARE', (task['project_id'],)).fetchone()
+        if (not current or current['paused'] or current['version'] != task['connection_version']
+                or not maker or not maker['enabled'] or maker['role'] != 'ADMIN'
+                or (policy.require_independent_approval and (not checker or not checker['enabled'] or checker['role'] != 'ADMIN'))
+                or not project or project['archived_at'] or project['deleted_at']):
+            conn.execute("""UPDATE broker_order_submissions SET status='NOT_SENT'
+                WHERE run_id=%s AND instrument=%s AND status='PENDING_RECONCILIATION'""", (body.run_id, body.instrument))
+            db.event('broker_order.not_sent', user['id'], {'intent_hash':intent_hash}, run_id=body.run_id, conn=conn)
+            return {**order_result(reserved), 'status':'NOT_SENT'}
+        headers = {**request_headers('bearer', '', token), 'Content-Type':'application/json'}
+        try:
+            _, result = send(httpx.URL('https://api-hft.upstox.com/v3/order/place'), 'POST', headers,
+                             token, json.dumps(payload).encode())
+        except UpstreamError:
+            return order_result(reserved)
+        data = result.get('data') if isinstance(result, dict) else None
+        ids = data.get('order_ids') if isinstance(data, dict) else None
+        if isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], str) and 0 < len(ids[0]) <= 128:
+            conn.execute("""UPDATE broker_order_submissions SET status='SUBMITTED',broker_order_id=%s
+                WHERE run_id=%s AND instrument=%s AND status='PENDING_RECONCILIATION' AND broker_order_id IS NULL""",
+                (ids[0], body.run_id, body.instrument))
+            updated = conn.execute('SELECT * FROM broker_order_submissions WHERE run_id=%s AND instrument=%s',
+                                   (body.run_id, body.instrument)).fetchone()
+            return order_result(updated)
+    return order_result(reserved)
 
 
-class OrderLookup(BaseModel):
-    run_id: uuid.UUID
-    instrument: str = Field(max_length=130)
+TERMINAL_ORDERS = {'complete': 'FILLED', 'rejected': 'REJECTED', 'cancelled': 'CANCELLED',
+                   'cancelled after market order': 'CANCELLED'}
+
+
+def observed_order(row):
+    state = row['broker_state'] or {}
+    return {'status': state.get('status', row['status']), 'order_id': row['broker_order_id'],
+            'filled_quantity': state.get('filled_quantity'), 'average_price': state.get('average_price'),
+            'submission_status': row['status'], 'reconciled_at': row['reconciled_at']}
 
 
 @router.post('/{ident}/orders/status')
 def lookup_limit(ident: uuid.UUID, body: OrderLookup, user: User):
     access.admin(user)
-    row = db.query("""SELECT o.broker_order_id,o.payload,t.connection_version,c.version,c.secret,c.paused
-        FROM broker_order_submissions o JOIN broker_analysis_tasks t USING(run_id)
-        JOIN external_api_connections c ON c.id=t.connection_id
-        WHERE c.id=%s AND o.run_id=%s AND o.instrument=%s AND o.submitted_by=%s""",
-        (ident,body.run_id,body.instrument,user['id']),one=True)
-    if not row or row['paused'] or not row['secret'] or row['connection_version'] != row['version']:
-        raise HTTPException(409, 'Use the broker order book to verify this submission.')
-    token = decrypt(ident,row['secret'])
+    with db.connect() as conn:
+        row = load_order(conn, ident, body, user)
+        if row['submitted_by'] != user['id']:
+            raise HTTPException(404, 'Order intent unavailable.')
+    previous = observed_order(row)
+    if row['status'] in (*TERMINAL_ORDERS.values(), 'AWAITING_APPROVAL', 'APPROVED', 'NOT_SENT'):
+        return previous
+    if row['paused'] or not row['secret']:
+        return {**previous, 'reconciliation_required': True, 'detail':'Restore the connection to verify with Upstox.'}
+    if not row['account_id'] and row['connection_version'] != row['version']:
+        return {**previous, 'reconciliation_required': True, 'detail':'This legacy receipt has no recorded broker account.'}
+    token = decrypt(ident, row['secret'])
     try:
+        if row['account_id'] and broker_account(token) != row['account_id']:
+            return {**previous, 'reconciliation_required': True, 'detail':'Connect the original broker account to reconcile.'}
         _, book = send(httpx.URL('https://api.upstox.com/v2/order/retrieve-all'), 'GET',
                        request_headers('bearer','',token),token,None)
     except UpstreamError:
-        raise HTTPException(502, 'Could not read the Upstox order book.') from None
-    matches = [item for item in (book or {}).get('data', []) if isinstance(item,dict)
-               and item.get('instrument_token') == body.instrument and
-               (item.get('order_id') == row['broker_order_id'] if row['broker_order_id']
-                else item.get('tag') == row['payload']['tag'])]
+        return {**previous, 'reconciliation_required': True, 'detail':'Could not verify with Upstox. Check the broker order book.'}
+    data = book.get('data') if isinstance(book, dict) else book
+    matches = [item for item in data if isinstance(item, dict) and item.get('instrument_token') == body.instrument
+               and (item.get('order_id') == row['broker_order_id'] if row['broker_order_id']
+                    else item.get('tag') == row['payload']['tag'])] if isinstance(data, list) else []
     if len(matches) != 1:
-        return {'status':'PENDING_RECONCILIATION'}
+        return {**previous, 'reconciliation_required': True, 'detail':'No unique match in the current broker order book.'}
     item = matches[0]
-    return {key:item.get(key) for key in ('status','order_id','filled_quantity','average_price')}
+    order_id, state = item.get('order_id'), item.get('status')
+    if not isinstance(order_id, str) or not 0 < len(order_id) <= 128 or not isinstance(state, str) or not 0 < len(state) <= 64:
+        return {**previous, 'reconciliation_required': True, 'detail':'The broker returned an incomplete order receipt.'}
+    state = state.strip().lower()
+    details = {'status': state, 'filled_quantity': item.get('filled_quantity'), 'average_price': item.get('average_price')}
+    details = {key: value for key, value in details.items()
+               if key == 'status' or (type(value) in (int, float) and value >= 0 and Decimal(str(value)).is_finite())}
+    with db.connect() as conn:
+        current = load_order(conn, ident, body, user)
+        if (current['version'] != row['version'] or current['paused'] or current['reconciled_at'] != row['reconciled_at']
+                or (current['broker_order_id'] and current['broker_order_id'] != order_id)
+                or current['status'] in TERMINAL_ORDERS.values()):
+            return observed_order(current)
+        final = conn.execute('''UPDATE broker_order_submissions SET status=%s,broker_order_id=%s,broker_state=%s,reconciled_at=now()
+            WHERE run_id=%s AND instrument=%s RETURNING *''',
+            (TERMINAL_ORDERS.get(state, 'SUBMITTED'), order_id, Jsonb(details), body.run_id, body.instrument)).fetchone()
+        db.event('broker_order.reconciled', user['id'], {'status':final['status']}, run_id=body.run_id, conn=conn)
+        return observed_order(final)

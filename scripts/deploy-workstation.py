@@ -4,6 +4,7 @@ import base64
 import datetime
 import fnmatch
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -206,11 +207,33 @@ def get_json(url):
     with opener.open(url,timeout=5) as response:
         return json.load(response)
 
-def wait_ready():
+def release_revision(release):
+    revision=(release/'source-commit').read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{40}',revision):
+        raise ValueError('Missing or malformed release revision.')
+    return revision
+
+def migration_ledger(release):
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted((release/'backend/sql').glob('*.sql'))
+    }
+
+def verify_migration_ledger(release,password):
+    expected=migration_ledger(release)
+    applied=dict(line.split(':',1) for line in pg(
+        "SELECT name||':'||checksum FROM schema_migrations ORDER BY name",password,DATABASE).splitlines())
+    if not expected or any(applied.get(name)!=digest for name,digest in expected.items()):
+        raise RuntimeError('CORE-AI migration ledger does not match this release.')
+    print('CORE-AI release migration ledger verified:',len(expected),'migrations')
+
+def wait_ready(expected_revision=None):
     for _ in range(40):
         try:
             d=get_json(f'http://127.0.0.1:{PORT}/health')
             if d.get('project_id')=='core-ai' and d.get('database_connected'):
+                if expected_revision and d.get('revision')!=expected_revision:
+                    raise ValueError('The running API does not match the built source revision.')
                 try:
                     get_json(f'http://127.0.0.1:{PORT}/api/v1/projects')
                 except urllib.error.HTTPError as e:
@@ -219,7 +242,19 @@ def wait_ready():
                 raise ValueError('Anonymous project access was not rejected.')
         except (OSError,ValueError):
             time.sleep(.5)
-    raise RuntimeError('CORE-AI health/authentication check failed. Routing was not switched.')
+    raise RuntimeError('CORE-AI health, source revision or authentication check failed. Routing was not switched.')
+
+def verify_lab(release,revision,required):
+    if not required:
+        return
+    run('systemctl','is-active','--quiet','core-ai-lab-gateway')
+    backend_python(release,'''from core_ai import program_gateway
+import sys
+details=program_gateway.health()
+if not details['launcher_ready'] or details['release_revision']!=sys.stdin.read().strip():
+    raise SystemExit('CORE-AI gateway runtime or source revision does not match this release.')
+print('CORE-AI gateway protocol, launcher and source revision verified.')
+''',stdin=revision)
 
 def backup(source):
     target=source/'backups'/('workstation-'+stamp())
@@ -261,6 +296,7 @@ def verify_backup(source):
 def deploy(release,source,args):
     if not re.fullmatch(r'/opt/core-ai/releases/[A-Za-z0-9_-]+',str(release)) or not (release/'ui/index.html').is_file():
         raise ValueError('Build a CORE-AI release first.')
+    revision=release_revision(release)
     oldcfg=load_env() if ENV.exists() else {}
     legacy=parse_env(source/'config.env') if (source/'config.env').exists() else {}
     host=domain(args.domain or oldcfg.get('CORE_AI_ORIGIN','').removeprefix('https://') or legacy.get('CORE_DOMAIN') or input('Dashboard domain: ').strip().lower())
@@ -272,6 +308,8 @@ def deploy(release,source,args):
     if ENV.exists():
         backup(source)
     cfg=database_setup('https://'+host,model_url)
+    if args.require_lab:
+        cfg['CORE_AI_REQUIRE_LAB']='1'
     cfg['CORE_AI_VPS_ENDPOINT']=args.endpoint or oldcfg.get('CORE_AI_VPS_ENDPOINT') or legacy.get('CORE_VPS_ENDPOINT') or input('Reachable VPS IPv4 or DNS name (WireGuard): ').strip()
     sys.path.insert(0,str(source/'scripts'))
     import network
@@ -283,7 +321,9 @@ def deploy(release,source,args):
     # Release becomes immutable to the application account before execution.
     run('chown','-R','root:root',str(release))
     backend_python(release,"from pathlib import Path; from core_ai import db; db.migrate(Path('"+str(release/ 'backend/sql')+"'))")
-    count=pg('SELECT count(*) FROM users',cfg['CORE_AI_DATABASE_URL'].split(':',2)[2].split('@')[0],DATABASE)
+    password=urlsplit(cfg['CORE_AI_DATABASE_URL']).password
+    verify_migration_ledger(release,password)
+    count=pg('SELECT count(*) FROM users',password,DATABASE)
     if count=='0':
         username=legacy.get('CORE_ADMIN_USERNAME') or input('CORE-AI administrator username: ').strip().lower()
         if not re.fullmatch(r'[a-z][a-z0-9_@.\-]{1,63}',username):
@@ -336,16 +376,17 @@ def deploy(release,source,args):
         run('systemctl','daemon-reload')
         restart_after=datetime.datetime.now(datetime.timezone.utc).isoformat()
         run('systemctl','restart','core-ai-api','core-ai-worker')
-        wait_ready()
+        wait_ready(revision)
         # Worker heartbeat proves queue service startup rather than only HTTP startup.
         for n in range(20):
             run('systemctl','is-active','--quiet','core-ai-worker')
-            heartbeat=pg("SELECT count(*) FROM worker_status WHERE heartbeat>'"+restart_after+"'::timestamptz AND heartbeat>now()-interval '20 seconds'",cfg['CORE_AI_DATABASE_URL'].split(':',2)[2].split('@')[0],DATABASE)
+            heartbeat=pg("SELECT count(*) FROM worker_status WHERE id='main' AND heartbeat>'"+restart_after+"'::timestamptz AND heartbeat>now()-interval '20 seconds'",urlsplit(cfg['CORE_AI_DATABASE_URL']).password,DATABASE)
             if heartbeat=='1':
                 break
             if n==19:
                 raise RuntimeError('Task worker did not become ready.')
             time.sleep(.5)
+        verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
         for p,target in ((current,release),(frontend,release/'ui')):
             temp=p.with_name(p.name+'.next')
             temp.unlink(missing_ok=True)
@@ -417,21 +458,25 @@ def main():
         elif action=='verify-backup':
             verify_backup(source)
         elif action=='publish':
-            wait_ready()
+            wait_ready(release_revision(release))
             install_route(source,load_env()['CORE_AI_ORIGIN'].removeprefix('https://'))
             print('Caddy route validated and reloaded. Verify public HTTPS with ./core-ai doctor.')
         elif action=='test-model':
             backend_python(release,"from core_ai import models; import httpx; c=models.config(); r=httpx.post(c['endpoint']+'/api/generate',json={'model':c['model'],'prompt':'Reply with OK.','stream':False,'options':{'num_predict':32}},timeout=180,trust_env=False); r.raise_for_status(); x=r.json(); assert not x.get('error') and (x.get('response') or x.get('thinking')); print('PASS: model generation from native CORE-AI backend')")
         elif action=='doctor':
-            wait_ready()
-            print('CORE-AI API, database and anonymous-access protection: healthy')
+            revision=release_revision(release)
+            wait_ready(revision)
+            print('CORE-AI API, database and anonymous-access protection: healthy',revision)
             for service in ('core-ai-api','core-ai-worker'):
                 run('systemctl','is-active',service)
             backend_python(release,"from core_ai import models,db; r=db.query(\"SELECT heartbeat>now()-interval '20 seconds' AS online FROM worker_status WHERE id='main'\",one=True); print('Worker heartbeat:', 'online' if r and r['online'] else 'OFFLINE'); x=models.list_models(); print('Ollama reachable; installed models:',len(x['models']))")
             cfg=load_env()
+            from urllib.parse import urlsplit
+            verify_migration_ledger(release,urlsplit(cfg['CORE_AI_DATABASE_URL']).password)
+            verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
             try:
                 result=get_json(cfg['CORE_AI_ORIGIN']+'/api/workstation')
-                assert result['project_id']=='core-ai'
+                assert result['project_id']=='core-ai' and result.get('revision')==revision
                 print('Public HTTPS and CORE-AI identity: verified')
             except Exception:
                 print('PENDING: public HTTPS. Check domain DNS and inbound TCP 80/443.')
@@ -442,6 +487,7 @@ def main():
     parser.add_argument('--domain')
     parser.add_argument('--model-host')
     parser.add_argument('--endpoint')
+    parser.add_argument('--require-lab',action='store_true')
     args=parser.parse_args()
     deploy(args.release.resolve(),args.source.resolve(),args)
 

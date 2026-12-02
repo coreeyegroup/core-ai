@@ -13,7 +13,7 @@ import {ChatModelPicker,ChatPopover,ConversationDialog,isTextModel} from './Chat
 
 type Attachment={name:string;content:string;file_id?:string;status?:string};
 type ProgramStep={step:number;tool:string;recipe?:string;result:{file_id?:string;file_name?:string;[key:string]:unknown}};
-type Message={program_steps?:ProgramStep[];id:string;role:'user'|'assistant';content:string;skill_versions?:SkillVersion[];sources?:{id:string;title:string}[];attachments:Attachment[];model:string|null;status:string;error:string|null;created_at:string};
+type Message={program_steps?:ProgramStep[];id:string;role:'user'|'assistant';content:string;skill_versions?:SkillVersion[];sources?:{id:string;title:string;version?:number;excerpt?:{characters:number;truncated:boolean}}[];attachments:Attachment[];model:string|null;status:string;error:string|null;created_at:string};
 type Conversation={id:string;title:string;model:string;mode:ChatDefaults['mode'];instructions:string;project_id:string|null;temperature:number;max_tokens:number;pinned:boolean;archived:boolean;updated_at:string;messages:Message[];generation:{id:string;status:string}|null};
 type Preferences=ChatDefaults&{model:string;instructions:string;project_id:string|null;agent_id?:string|null;skill_selection?:SkillSelection;use_programs?:boolean};
 type Draft={text:string;attachments:Attachment[];preferences?:Preferences};
@@ -306,7 +306,21 @@ export function ChatHistory({tick,open,navigation}:{tick:number;open:()=>void;na
 }
 function CodeBlock({children}:{children?:ReactNode}){const ref=useRef<HTMLPreElement>(null),[copied,setCopied]=useState(false);return <div className="code-block"><header><span>Code</span><button onClick={async()=>{try{await navigator.clipboard.writeText(ref.current?.textContent||'');setCopied(true);setTimeout(()=>setCopied(false),1800);}catch{setCopied(false);}}}>{copied?'Copied':'Copy code'}</button></header><pre ref={ref}>{children}</pre></div>;}
 export function MessageMarkdown({text}:{text:string}){return <div className="message-markdown"><Markdown remarkPlugins={[remarkGfm,remarkMath]} rehypePlugins={[[rehypeKatex,{trust:false,maxExpand:1000,maxSize:10}]]} skipHtml urlTransform={url=>/^(https?:\/\/|mailto:|#)/i.test(url)?url:''} components={{pre:({children})=><CodeBlock>{children}</CodeBlock>,a:({children,href})=><a href={href} target={href?.startsWith('#source:')?undefined:'_blank'} rel="noopener noreferrer" onClick={e=>{if(href?.startsWith('#source:')){e.preventDefault();const [id,query]=href.slice(8).split('?');const version=Number(new URLSearchParams(query).get('version'));window.dispatchEvent(new CustomEvent('core-ai-source',{detail:{id,version:Number.isSafeInteger(version)&&version>0?version:undefined}}));}}}>{children}</a>,img:({alt})=><span className="attachment-reference">[Image reference: {alt||'image'}]</span>}}>{text.replace(/\[([0-9a-f]{8}-[0-9a-f-]{27})\](?!\()/gi,(_,id)=>'[Source '+id.slice(0,8)+'](#source:'+id+')')}</Markdown></div>;}
-function exportChat(c:Conversation){const text='# '+c.title+'\n\n'+c.messages.map(m=>'## '+(m.role==='user'?'You':'CORE-AI')+'\n\n'+m.content+(m.attachments.length?'\n\nAttachments: '+m.attachments.map(a=>a.name).join(', '):'')).join('\n\n');const url=URL.createObjectURL(new Blob([text],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='core-ai-conversation.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+function exportChat(c:Conversation){
+ const messages=c.messages.map(m=>[
+  '## '+(m.role==='user'?'You':'CORE-AI'),
+  m.role==='assistant'?'Status: '+m.status+(m.model?' · Model: '+m.model:''):'',
+  m.content,
+  m.attachments.map(a=>'Attachment: '+a.name+(a.file_id?' · File '+a.file_id:'')+'\n\n'+a.content).join('\n\n'),
+  (m.sources??[]).map(source=>'Source: '+source.title+' · '+source.id+
+    (source.version?' · Version '+source.version:'')+(source.excerpt?.truncated?' · Excerpt truncated':'')).join('\n'),
+ ].filter(Boolean).join('\n\n'));
+ const text=['# '+c.title,'Conversation: '+c.id,...messages].join('\n\n');
+ const url=URL.createObjectURL(new Blob([text],{type:'text/markdown'}));
+ const download=document.createElement('a');
+ download.href=url;download.download='core-ai-conversation.md';download.click();
+ setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 export default function Chat({tick,visible=true,sendKey='Enter',chatDefaults=defaultChat,onSetup}:{onSetup:()=>void;tick:number;visible?:boolean;sendKey?:'Enter'|'CtrlEnter';chatDefaults?:ChatDefaults}){
  const {id,select,revision,changed,drafts,newChat,pane,selection,isCurrent,rememberTitle}=useChat();
  const viewer=useSession().role==='VIEWER';
@@ -481,7 +495,7 @@ export default function Chat({tick,visible=true,sendKey='Enter',chatDefaults=def
      {!!m.program_steps?.length&&<details className="message-sources"><summary>Program execution history ({m.program_steps.length})</summary>{m.program_steps.map(step=><details key={step.step}><summary>{step.tool}{step.recipe?' · '+step.recipe:''}</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(step.result,null,2)}</pre>{step.result.file_id&&<a href={'/api/v1/files/'+encodeURIComponent(step.result.file_id)+'/download'}>Download {step.result.file_name||'generated file'}</a>}</details>)}</details>}
      {!!m.sources?.length&&<details className="message-sources">
       <summary>Project sources supplied to the model</summary>
-      {m.sources.map(source=><button type="button" className="link" key={source.id} onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-source',{detail:{id:source.id}}))}>{source.title}</button>)}
+      {m.sources.map(source=><button type="button" className="link" key={source.id} onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-source',{detail:{id:source.id,version:source.version}}))}>{source.title}{source.version?' · v'+source.version:''}</button>)}
      </details>}
      {m.attachments.length>0&&<div className="message-files">{m.attachments.map((f,i)=><details key={i}><summary>{f.name}</summary><pre>{f.content}</pre></details>)}</div>}
      <div className="message-actions">

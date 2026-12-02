@@ -1,6 +1,7 @@
 import importlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -44,6 +45,22 @@ class GatewayTests(unittest.TestCase):
             root=Path(tmp)
             for request in [{"action":"run","command":"id"},{"action":"install"},{"action":"catalog","path":"/"}]:
                 with self.assertRaises(ValueError): g.route(root,request,root)
+    def test_health_is_read_only_and_does_not_dispatch(self):
+        root=Path("/tmp")
+        with patch.object(g.subprocess,"run",return_value=subprocess.CompletedProcess([],0)) as run:
+            result=g.route(root,{"action":"health"},root)
+            self.assertEqual(result["protocol"],1)
+            self.assertTrue(result["launcher_ready"])
+            self.assertEqual(run.call_args.args[0][:3],["docker","version","--format"])
+        with self.assertRaises(ValueError):
+            g.route(root,{"action":"health","recipe":"position-sizing"},root)
+
+    def test_local_denial_overrides_pinned_recipe(self):
+        root=Path("/tmp")
+        with patch.dict(g.os.environ,{"CORE_AI_LAB_DENY_RECIPES":"position-sizing"}),patch.object(g,"prepare") as prepare:
+            with self.assertRaisesRegex(ValueError,"disabled"):
+                g.execute(root,{"action":"run","recipe":"position-sizing","values":[],"extension":None,"file_data":None},root)
+            prepare.assert_not_called()
     def test_unix_socket_protocol(self):
         import socket
         import threading

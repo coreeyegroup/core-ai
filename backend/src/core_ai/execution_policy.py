@@ -1,13 +1,16 @@
 """Administrator-configurable inference budgets and one shared model tool loop."""
 import json
 import time
+from typing import Annotated
 import httpx
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from psycopg.types.json import Jsonb
 from . import auth,access,db,models
 
 router=APIRouter(prefix="/api/v1/execution-policy")
+ModelName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")]
+ModelDigest = Annotated[str, StringConstraints(pattern=r"^(sha256:)?[0-9a-fA-F]{64}$")]
 
 class Policy(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -18,9 +21,14 @@ class Policy(BaseModel):
     max_turns:int=Field(default=6,ge=1,le=24)
     max_calls:int=Field(default=8,ge=1,le=40)
     max_model_gib:float=Field(default=0,ge=0,le=1024,allow_inf_nan=False)
+    inference_slots:int=Field(default=1,ge=1,le=8)
+    model_slots:int=Field(default=0,ge=0,le=8)
+    verify_model_metadata:bool=False
+    expected_model_digests:dict[ModelName,ModelDigest]=Field(default_factory=dict,max_length=32)
 
-def get():
-    row=db.query("SELECT value FROM settings WHERE key='execution_policy'",one=True)
+def get(conn=None):
+    sql = "SELECT value FROM settings WHERE key='execution_policy'"
+    row = conn.execute(sql).fetchone() if conn is not None else db.query(sql,one=True)
     return Policy.model_validate(row["value"]) if row else Policy()
 
 @router.get("")
@@ -34,17 +42,89 @@ def configure(body:Policy,user=Depends(auth.session)):
     db.event("execution.policy.updated",user["id"],body.model_dump())
     return body
 
-def admit_model(name,policy):
-    if not models.supports_generation({'name':name}):
+def digest_id(value):
+    return value.lower().removeprefix('sha256:') if isinstance(value, str) else None
+
+def admit_model(name,policy,*,context_tokens=None,operation='generation'):
+    expected = policy.expected_model_digests.get(name)
+    verify = policy.verify_model_metadata or bool(expected)
+    if not verify and operation == 'generation' and not models.supports_generation({'name':name}):
         raise ValueError('Choose a generation model, not an embedding-only model.')
-    # Optional operator-provided size cap is not a measurement of free RAM/VRAM.
+    if not (verify or policy.max_model_gib):
+        return None
+    items = models.list_models()['models']
+    item = next((model for model in items if model.get('name') == name), None)
+    if item is None:
+        raise ValueError('Selected model is unavailable in the provider catalog.')
+    if expected and digest_id(item.get('digest')) != digest_id(expected):
+        raise ValueError('Selected model digest changed. Review the model pin before retrying.')
     if policy.max_model_gib:
-        items=models.list_models()["models"]
-        item=next((x for x in items if x["name"]==name),None)
-        if not item or not isinstance(item.get("size"),int):
-            raise ValueError("Model size unavailable for configured admission policy.")
-        if item["size"]>policy.max_model_gib*1024**3:
-            raise ValueError("Model exceeds configured size limit.")
+        size = item.get('size')
+        if type(size) is not int or size <= 0:
+            raise ValueError('Model size unavailable for configured admission policy.')
+        if size > policy.max_model_gib * 1024**3:
+            raise ValueError('Model exceeds configured size limit.')
+    if verify:
+        info = models.inspect_model(name)
+        capability = 'embedding' if operation == 'embedding' else 'completion'
+        if capability not in info['capabilities']:
+            raise ValueError(f'Selected model does not advertise {capability} capability.')
+        if context_tokens is not None:
+            windows = [v for v in info['context_windows'].values() if type(v) is int and v > 0]
+            if not windows or context_tokens > max(windows):
+                raise ValueError('Requested context exceeds the verified model limit or the limit is unavailable.')
+        return {'model': name, 'digest': digest_id(item.get('digest')),
+                'capabilities': info['capabilities'], 'context_windows': info['context_windows']}
+    return None
+
+INFERENCE_QUEUE = """SELECT id,model,status,created_at,started_at,finished_at,metrics,
+        CASE WHEN connection_id IS NULL THEN 'task' ELSE 'automation' END AS kind,
+        coalesce('connection:'||connection_id::text,'project:'||project_id::text,'user:'||requested_by::text) AS scope
+    FROM runs
+    UNION ALL
+    SELECT id,model,status,created_at,started_at,finished_at,metrics,'chat' AS kind,
+        coalesce('project:'||project_id::text,'user:'||requested_by::text) AS scope
+    FROM chat_generations"""
+
+def next_job(conn, *, kinds=None, last_automation=None):
+    # The scheduler and direct claim callers share the same transaction lock.
+    conn.execute('SELECT pg_advisory_xact_lock(187875436)')
+    policy = get(conn)
+    limit = min(policy.model_slots or policy.inference_slots, policy.inference_slots)
+    return conn.execute(f"""
+        WITH jobs AS NOT MATERIALIZED ({INFERENCE_QUEUE}),
+        active AS (SELECT model,count(*) AS slots FROM jobs
+            WHERE status IN ('RUNNING','CANCEL_REQUESTED') GROUP BY model),
+        served AS (SELECT scope,max(started_at) AS last_start FROM jobs
+            WHERE started_at > now()-interval '5 minutes' GROUP BY scope)
+        SELECT j.id,j.kind FROM jobs j
+        LEFT JOIN active a ON a.model=j.model
+        LEFT JOIN served s ON s.scope=j.scope
+        WHERE j.status='QUEUED' AND (%s::text[] IS NULL OR j.kind=ANY(%s::text[]))
+          AND (SELECT coalesce(sum(slots),0) FROM active)<%s AND coalesce(a.slots,0)<%s
+        ORDER BY ((j.kind='automation')=%s) NULLS LAST,
+            CASE WHEN %s>1 THEN s.last_start END NULLS FIRST,j.created_at,j.id
+        LIMIT 1""", (kinds, kinds, policy.inference_slots, limit, last_automation,
+                     policy.inference_slots)).fetchone()
+
+@router.get("/provider")
+def provider(user=Depends(auth.session)):
+    access.admin(user)
+    policy = get()
+    queue = db.query(f"""
+        WITH jobs AS NOT MATERIALIZED ({INFERENCE_QUEUE})
+        SELECT count(*) FILTER (WHERE status='QUEUED') AS waiting,
+               count(*) FILTER (WHERE status IN ('RUNNING','CANCEL_REQUESTED')) AS running,
+               extract(epoch FROM now()-min(created_at) FILTER (WHERE status='QUEUED'))::float AS oldest_wait_seconds,
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM started_at-created_at))
+                   FILTER (WHERE started_at IS NOT NULL AND started_at>=created_at AND status<>'SCHEDULED') AS p95_wait_seconds,
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY (metrics->>'first_token_ms')::float)
+                   FILTER (WHERE jsonb_typeof(metrics->'first_token_ms')='number') AS p95_first_token_ms
+        FROM jobs WHERE status IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
+            OR (finished_at > now()-interval '1 hour' AND started_at IS NOT NULL)""", one=True)
+    installed = models.provider_status()
+    return {**installed, 'queue': queue, 'inference_slots': policy.inference_slots,
+            'slots_saturated': queue['running'] >= policy.inference_slots}
 
 def timeout(read):
     return httpx.Timeout(max(1,read),connect=8)
@@ -56,7 +136,7 @@ def bounded(value,limit=12000):
 def loop(*,model,messages,allowed,schemas,check,dispatch,record_model,record_metrics,options,budget,policy):
     if "tools" not in models.inspect_model(model)["capabilities"]:
         raise ValueError("Selected model does not advertise tool support.")
-    admit_model(model,policy)
+    admit_model(model,policy,context_tokens=options.get('num_ctx'))
     if not allowed: raise ValueError("Enable at least one permitted tool.")
     specs=[{"type":"function","function":{"name":schemas[t][0],"description":schemas[t][1],
             "parameters":schemas[t][2].model_json_schema()}} for t in allowed]

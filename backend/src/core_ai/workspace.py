@@ -119,7 +119,7 @@ def project_connections(ident: uuid.UUID, user=Depends(auth.session)):
 def members(ident:uuid.UUID,user=Depends(auth.session)):
     with db.connect() as conn:
         access.project(conn,user,ident)
-        return conn.execute('SELECT m.*,u.username FROM project_members m JOIN users u ON u.id=m.user_id WHERE project_id=%s ORDER BY u.username',(ident,)).fetchall()
+        return conn.execute('SELECT m.*,u.username FROM project_members m JOIN users u ON u.id=m.user_id WHERE project_id=%s AND NOT u.is_service ORDER BY u.username',(ident,)).fetchall()
 
 class Membership(BaseModel):
     username:str=Field(min_length=2,max_length=64)
@@ -130,7 +130,7 @@ def add_member(ident:uuid.UUID,body:Membership,user=Depends(auth.session)):
     with db.connect() as conn:
         p=access.project(conn,user,ident,True)
         if user['role']!='ADMIN' and p['owner_id']!=user['id']:raise HTTPException(403,'Project owner access is required.')
-        target=conn.execute('SELECT id FROM users WHERE username=%s AND enabled',(body.username,)).fetchone()
+        target=conn.execute('SELECT id FROM users WHERE username=%s AND enabled AND NOT is_service',(body.username,)).fetchone()
         if not target:raise HTTPException(422,'Active account not found.')
         if target['id']==p['owner_id']:raise HTTPException(409,'The owner membership cannot be replaced.')
         conn.execute('INSERT INTO project_members VALUES (%s,%s,%s) ON CONFLICT(project_id,user_id) DO UPDATE SET role=excluded.role',(ident,target['id'],body.role))
@@ -154,7 +154,7 @@ def source(ident:uuid.UUID,version:int|None=None,user=Depends(auth.session)):
         if not row:raise HTTPException(404,'Source not found.')
         access.project(conn,user,row['project_id'])
         if version is not None:
-            prior=conn.execute('SELECT title,content FROM document_versions WHERE document_id=%s AND version=%s',(ident,version)).fetchone()
+            prior=conn.execute('SELECT title,content,version FROM document_versions WHERE document_id=%s AND version=%s',(ident,version)).fetchone()
             if not prior:raise HTTPException(404,'Source version not found.')
             row.update(prior)
         row['versions']=conn.execute('SELECT version,created_at FROM document_versions WHERE document_id=%s ORDER BY version DESC',(ident,)).fetchall()
@@ -290,7 +290,7 @@ class NewUser(BaseModel):
 @router.get('/access/users')
 def users(user=Depends(auth.session)):
     access.admin(user)
-    return db.query('SELECT id,username,role,enabled,created_at FROM users ORDER BY created_at')
+    return db.query('SELECT id,username,role,enabled,created_at FROM users WHERE NOT is_service ORDER BY created_at')
 
 @router.post('/access/users',status_code=201)
 def create_user(body:NewUser,user=Depends(auth.session)):
@@ -310,7 +310,7 @@ def user_state(ident:uuid.UUID,body:UserState,user=Depends(auth.session)):
     access.admin(user)
     if ident==user['id'] and (not body.enabled or body.role!='ADMIN'):raise HTTPException(409,'Keep your own administrator access. Use another administrator for this change.')
     with db.connect() as conn:
-        if not conn.execute('UPDATE users SET role=%s,enabled=%s WHERE id=%s RETURNING id',(body.role,body.enabled,ident)).fetchone():raise HTTPException(404,'Account not found.')
+        if not conn.execute('UPDATE users SET role=%s,enabled=%s WHERE id=%s AND NOT is_service RETURNING id',(body.role,body.enabled,ident)).fetchone():raise HTTPException(404,'Account not found.')
         conn.execute('DELETE FROM sessions WHERE user_id=%s',(ident,))
         db.event('account.access_changed',user['id'],{'user_id':str(ident),'role':body.role,'enabled':body.enabled},conn=conn)
     return {'ok':True}

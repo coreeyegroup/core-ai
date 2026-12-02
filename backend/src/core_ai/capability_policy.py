@@ -15,19 +15,33 @@ def validate_scope(scope):
 
 def current_actor(run,write=False):
     with db.connect() as conn:
+        if run.get("connection_id"):
+            from .connections import authorize_execution
+            return authorize_execution(conn,run)
         user=conn.execute("SELECT id,role FROM users WHERE id=%s AND enabled",(run["requested_by"],)).fetchone()
         if not user: raise ValueError("The requesting account is inactive.")
         access.writer(user)
         if run.get("project_id") is not None: access.project(conn,user,run["project_id"],write)
         return user
 
-def current_profile(run,user):
-    if not run.get("agent_id"): raise ValueError("An agent profile is required.")
+def verify_profile(run,user):
+    if not run.get("agent_id") or run.get("connection_id"):
+        return None
     with db.connect() as conn:
-        profile=access.agent(conn,user,run["agent_id"])
-        if profile.get("deleted_at") or not profile["enabled"] or profile["runtime_mode"]!="tools":
-            raise ValueError("Agent tool permission was revoked.")
-        return profile
+        profile=access.agent_for_project(conn,user,run["agent_id"],run.get("project_id"))
+    if profile.get("deleted_at") or not profile["enabled"]:
+        raise ValueError("The agent was disabled or the project grant was revoked.")
+    if profile["owner_id"]!=user["id"] and user["role"]!="ADMIN":
+        version=run.get("agent_version")
+        if version is not None and profile["version"]!=version:
+            raise ValueError("The shared agent version changed. Review and submit again.")
+    return profile
+
+def current_profile(run,user):
+    profile=verify_profile(run,user)
+    if not profile or profile["runtime_mode"]!="tools":
+        raise ValueError("Agent tool permission was revoked.")
+    return profile
 
 def permitted_tools(run,user):
     profile=current_profile(run,user)

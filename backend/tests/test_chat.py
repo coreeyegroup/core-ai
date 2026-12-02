@@ -213,3 +213,29 @@ def test_inputs_bounded_and_mutation_protected(signed):
     assert signed.post('/api/v1/chat/conversations/'+ident+'/messages',json=bad).status_code==422
     bad['attachments']=[{'name':'one','content':'a'*20000},{'name':'two','content':'b'*20000}]
     assert signed.post('/api/v1/chat/conversations/'+ident+'/messages',json=bad).status_code==422
+
+
+def test_truncated_model_stream_preserves_partial_answer(monkeypatch):
+    import json
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from core_ai import chat
+
+    client = MagicMock()
+    stream = client.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+    stream.iter_lines.return_value = iter([json.dumps({'message': {'content': 'partial'}, 'done': False})])
+    finish = MagicMock()
+    monkeypatch.setattr(chat.httpx, 'Client', client)
+    monkeypatch.setattr(chat, 'context', lambda _: [])
+    monkeypatch.setattr(chat, 'finish', finish)
+    monkeypatch.setattr(chat.db, 'query', MagicMock(return_value={'status': 'RUNNING'}))
+    monkeypatch.setattr(chat.execution_policy, 'get', lambda: SimpleNamespace(model_read_seconds=2, chat_seconds=2))
+    monkeypatch.setattr(chat.execution_policy, 'admit_model', lambda *args, **kwargs: None)
+    monkeypatch.setattr(chat.models, 'config', lambda: {'endpoint': 'http://127.0.0.1:11434'})
+    monkeypatch.setattr(chat.capability_policy, 'current_actor', lambda *args, **kwargs: {})
+    monkeypatch.setattr(chat.capability_policy, 'verify_profile', lambda *args, **kwargs: None, raising=False)
+
+    chat.execute({'id': 'fixture', 'model': 'test:latest', 'temperature': 0, 'max_tokens': 20}, Event())
+    assert finish.call_args.args[1:3] == ('FAILED', 'partial')
+    assert 'before completion' in finish.call_args.args[3]

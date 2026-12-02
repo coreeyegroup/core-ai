@@ -8,6 +8,7 @@ import time
 from urllib.parse import urlsplit
 
 import httpx
+from fastapi import HTTPException
 
 from . import db
 
@@ -41,12 +42,14 @@ def destinations():
 def claim():
     with db.connect() as conn:
         item = conn.execute("""
-            SELECT d.run_id,d.destination,d.attempts,r.connection_id,r.request_id,r.model,
+            SELECT d.run_id,d.destination,d.attempts,d.replay_generation,r.connection_id,r.request_id,r.model,
                    r.status AS job_status,r.finished_at,
                    coalesce(c.revoked_at IS NULL AND NOT c.paused AND c.webhook_destination=d.destination
-                       AND (c.expires_at IS NULL OR c.expires_at>now()) AND u.enabled AND u.role='ADMIN',false) AS enabled
+                       AND (c.expires_at IS NULL OR c.expires_at>now()) AND i.available
+                       AND i.actor_id=r.requested_by AND c.project_id IS NOT DISTINCT FROM r.project_id
+                       AND c.agent_id IS NOT DISTINCT FROM r.agent_id,false) AS enabled
             FROM automation_webhook_deliveries d JOIN runs r ON r.id=d.run_id
-            LEFT JOIN automation_connections c ON c.id=r.connection_id LEFT JOIN users u ON u.id=c.created_by
+            LEFT JOIN automation_connections c ON c.id=r.connection_id LEFT JOIN automation_connection_identities i ON i.id=c.id
             WHERE d.status='PENDING' AND d.next_attempt_at<=now()
               AND r.status IN ('SUCCEEDED','FAILED','CANCELLED')
             ORDER BY d.next_attempt_at,d.run_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
@@ -73,6 +76,21 @@ def deliver(item, configured):
     destination = configured.get(item['destination'])
     if destination is None:
         return 'FAILED'
+    from .connections import authorize_execution
+    if 'replay_generation' in item:
+        try:
+            with db.connect() as conn:
+                active=conn.execute("""SELECT r.* FROM runs r
+                    JOIN automation_webhook_deliveries d ON d.run_id=r.id
+                    JOIN automation_connections c ON c.id=r.connection_id
+                    WHERE r.id=%s AND d.status='PENDING' AND d.attempts=%s AND d.replay_generation=%s
+                    AND c.webhook_destination=d.destination AND d.destination=%s""",
+                    (item['run_id'],item['attempts'],item['replay_generation'],item['destination'])).fetchone()
+                if not active:
+                    return 'CANCELLED'
+                authorize_execution(conn,active)
+        except (ValueError,HTTPException):
+            return 'CANCELLED'
     url, secret = destination
     job_id = str(item['run_id'])
     event = {
@@ -83,7 +101,7 @@ def deliver(item, configured):
     payload = json.dumps(event, separators=(',', ':')).encode()
     stamp = str(int(time.time()))
     signature = hmac.new(secret.encode(), stamp.encode()+b'.'+payload, hashlib.sha256).hexdigest()
-    headers = {'Content-Type':'application/json', 'X-Core-AI-Timestamp':stamp, 'X-Core-AI-Signature':'sha256='+signature}
+    headers = {'Content-Type':'application/json', 'X-Core-AI-Timestamp':stamp, 'X-Core-AI-Signature':'sha256='+signature, 'Idempotency-Key':job_id}
     try:
         # Do not follow redirects or read response bodies. URLs and secrets are provisioned outside the API.
         with httpx.Client(timeout=5, follow_redirects=False, trust_env=False) as client:
@@ -105,8 +123,8 @@ def run(stopping):
                 status = deliver(item,destinations())
                 db.query("""
                     UPDATE automation_webhook_deliveries SET status=%s,updated_at=now()
-                    WHERE run_id=%s AND attempts=%s AND status='PENDING'
-                """,(status,item['run_id'],item['attempts']))
+                    WHERE run_id=%s AND attempts=%s AND replay_generation=%s AND status='PENDING'
+                """,(status,item['run_id'],item['attempts'],item['replay_generation']))
                 continue
         except Exception:
             # Database interruptions can be retried. Never log callback URLs, signing keys or bodies.

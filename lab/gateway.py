@@ -6,6 +6,7 @@ import binascii
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import socketserver
 import subprocess
@@ -30,9 +31,22 @@ ACTIVE_LOCK=threading.Lock()
 ACTIVE_JOBS={}
 CATALOG_LOCK=threading.Lock()
 CATALOG_CACHE={}
+RELEASE_REVISION=None
 
 class Busy(ValueError):
     pass
+
+def disabled_recipes():
+    return {name.strip() for name in os.environ.get("CORE_AI_LAB_DENY_RECIPES","").split(",") if name.strip()}
+
+def runtime_health():
+    try:
+        result=subprocess.run(["docker","version","--format","{{.Server.Version}}"],timeout=2,
+                              check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        launcher_ready=result.returncode==0
+    except (OSError,subprocess.SubprocessError):
+        launcher_ready=False
+    return {"protocol":1,"launcher_ready":launcher_ready,"release_revision":RELEASE_REVISION}
 
 def entry(name):
     for key,tag,module in batch.catalog():
@@ -106,6 +120,10 @@ def build_catalog(root):
         programs.append(item)
     for row in rows.values():
         if "next_action" not in row:row.update(installation_review.classify(row["repository"],{}))
+    denied=disabled_recipes()
+    for item in programs:
+        if "*" in denied or item["id"] in denied:
+            item["state"]="operator-disabled"
     return {"schema":1,"programs":programs,"repositories":list(rows.values()),"native":installation_review.native_evidence(root),"native_profiles":native_profiles.evidence(root),"packages":package_runtime.evidence(root)}
 
 def catalog(root):
@@ -192,6 +210,9 @@ def execute(root,request,temp_root):
         raise ValueError("Invalid job ID")
     name=request["recipe"]
     if not isinstance(name,str): raise ValueError("Expected a reviewed recipe ID")
+    denied=disabled_recipes()
+    if "*" in denied or name in denied:
+        raise ValueError("Program is disabled by local policy")
     if not RUN_SLOT.acquire(blocking=False):
         raise Busy("Execution slot is busy; retry after the current run")
     ident=uuid.uuid4().hex
@@ -201,7 +222,7 @@ def execute(root,request,temp_root):
     container="core-ai-lab-gateway-"+ident
     start=time.monotonic()
     plan=None
-    record={"id":ident,"recipe":name,"state":"failed"}
+    record={"id":ident,"job_id":job,"recipe":name,"state":"failed"}
     try:
         with tempfile.TemporaryDirectory(dir=temp_root,prefix="job-") as directory:
             work=Path(directory)
@@ -263,6 +284,7 @@ def execute(root,request,temp_root):
 def route(root,request,temp_root):
     if not isinstance(request,dict): raise ValueError("Expected an object")
     if request=={"action":"catalog"}: return catalog(root)
+    if request=={"action":"health"}: return runtime_health()
     if request.get("action")=="run": return execute(root,request,temp_root)
     if set(request)=={"action","job_id"} and request["action"]=="cancel": return cancel_job(request["job_id"])
     raise ValueError("Unknown gateway action")
@@ -311,6 +333,7 @@ class Server(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):
         finally: REQUEST_SLOTS.release()
 
 def main():
+    global RELEASE_REVISION
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root",type=Path,default=Path.home()/"core-ai-lab")
     parser.add_argument("--socket",type=Path,default=Path(SOCKET))
@@ -320,6 +343,12 @@ def main():
         print(json.dumps(catalog(a.root),indent=2))
         return
     root=a.root.resolve(strict=True)
+    try:
+        revision=manager.git(manager.HERE,"rev-parse","HEAD").decode().strip()
+        if re.fullmatch(r"[0-9a-f]{40}",revision):
+            RELEASE_REVISION=revision
+    except (OSError,subprocess.SubprocessError):
+        pass
     if a.socket.exists() or a.socket.is_symlink():
         raise ValueError("Socket path already exists; inspect the service, do not replace it")
     # Service manager owns the private parent directory; no public TCP listener.
