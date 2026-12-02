@@ -28,3 +28,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn('ProtectHome=true',unit)
         self.assertNotIn('corei-os-mini',unit)
         self.assertNotIn('docker.sock',unit)
+
+    def test_snapshot_manifest_detects_corruption_without_opening_database(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            snapshot = Path(temporary)
+            (snapshot / 'core_ai.dump').write_bytes(b'fixture data')
+            (snapshot / 'workstation.env').write_text('fixture configuration')
+            (snapshot / 'release').write_text('fixture release')
+            deploy.write_snapshot_manifest(snapshot)
+            deploy.verify_snapshot(snapshot)
+            (snapshot / 'core_ai.dump').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'core_ai.dump'):
+                deploy.verify_snapshot(snapshot)

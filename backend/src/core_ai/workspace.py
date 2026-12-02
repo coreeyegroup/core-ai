@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 import uuid
-from fastapi import APIRouter,Depends,HTTPException
+from fastapi import APIRouter,Depends,HTTPException,Query
 from pydantic import BaseModel,Field,field_validator
 from typing import Literal
 from . import access,auth,db
@@ -239,15 +239,20 @@ def new_artifact(conn,user,body):
     return ident
 
 @router.get('/library/artifacts')
-def artifact_list(source_message_id:uuid.UUID|None=None,project_id:uuid.UUID|None=None,user=Depends(auth.session)):
+def artifact_list(source_message_id:uuid.UUID|None=None,project_id:uuid.UUID|None=None,before:uuid.UUID|None=None,
+                  q:str=Query('',max_length=200),limit:int=Query(200,ge=1,le=200),user=Depends(auth.session)):
     if project_id is not None:
         with db.connect() as conn: access.project(conn,user,project_id)
-    return db.query('''SELECT a.*,u.username AS owner FROM workspace_artifacts a JOIN users u ON u.id=a.owner_id
+    return db.query('''WITH visible AS (SELECT a.*,u.username AS owner FROM workspace_artifacts a JOIN users u ON u.id=a.owner_id
         WHERE (a.owner_id=%s OR %s='ADMIN' OR (a.visibility='PROJECT' AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=a.project_id AND m.user_id=%s)))
         AND (%s::uuid IS NULL OR (a.owner_id=%s AND a.source_message_id=%s))
         AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=a.project_id AND p.deleted_at IS NOT NULL)
         AND (%s::uuid IS NULL OR a.project_id=%s)
-        ORDER BY a.updated_at DESC LIMIT 200''',(user['id'],user['role'],user['id'],source_message_id,user['id'],source_message_id,project_id,project_id))
+        AND strpos(lower(a.title),lower(%s))>0)
+        SELECT * FROM visible
+        WHERE %s::uuid IS NULL OR (updated_at,id)<(SELECT updated_at,id FROM visible WHERE id=%s)
+        ORDER BY updated_at DESC,id DESC LIMIT %s''',
+        (user['id'],user['role'],user['id'],source_message_id,user['id'],source_message_id,project_id,project_id,q,before,before,limit))
 
 @router.post('/library/artifacts',status_code=201)
 def artifact_create(body:Artifact,user=Depends(auth.session)):

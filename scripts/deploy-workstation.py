@@ -256,6 +256,36 @@ if not details['launcher_ready'] or details['release_revision']!=sys.stdin.read(
 print('CORE-AI gateway protocol, launcher and source revision verified.')
 ''',stdin=revision)
 
+def snapshot_digest(path):
+    digest=hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda:stream.read(1024*1024),b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot_files(target):
+    required=('core_ai.dump','workstation.env','release')
+    names=required+(('core-ai.caddy',) if (target/'core-ai.caddy').is_file() else ())
+    if any(not (target/name).is_file() or (target/name).is_symlink() for name in names):
+        raise ValueError('Snapshot is missing required private files or contains a symbolic link.')
+    return names
+
+
+def write_snapshot_manifest(target):
+    files={name:snapshot_digest(target/name) for name in snapshot_files(target)}
+    write_private(target/'manifest.json',json.dumps({'format':1,'sha256':files},sort_keys=True)+'\n')
+
+
+def verify_snapshot(target):
+    manifest=json.loads((target/'manifest.json').read_text())
+    if manifest.get('format')!=1 or set(manifest.get('sha256',{}))!=set(snapshot_files(target)):
+        raise ValueError('Snapshot manifest does not match its files.')
+    for name,expected in manifest['sha256'].items():
+        if snapshot_digest(target/name)!=expected:
+            raise ValueError('Snapshot integrity check failed for '+name+'.')
+
+
 def backup(source):
     target=source/'backups'/('workstation-'+stamp())
     target.mkdir(parents=True,mode=0o700)
@@ -274,12 +304,15 @@ def backup(source):
     if SITE.exists():
         shutil.copy2(SITE,target/'core-ai.caddy')
     (target/'release').write_text(str((BASE/'current').resolve())+'\n')
+    write_snapshot_manifest(target)
     print('Private PostgreSQL/config backup:',target)
     return target
 
 def verify_backup(source):
     """Restore a fresh snapshot into an isolated temporary database, then drop it."""
     target=backup(source)
+    verify_snapshot(target)
+    started=time.monotonic()
     temporary='core_ai_verify_'+secrets.token_hex(6)
     pg('CREATE DATABASE '+temporary+' OWNER '+ROLE)
     try:
@@ -288,7 +321,7 @@ def verify_backup(source):
                 '-w','-h','/var/run/postgresql','-p',str(PGPORT),'-d',temporary,
                 '--exit-on-error','--no-owner','--no-privileges','--role='+ROLE,stdin=incoming)
         result=pg("SET ROLE "+ROLE+"; SELECT count(*) FROM schema_migrations; SELECT count(*) FROM users; SELECT count(*) FROM projects; SELECT count(*) FROM artifact_versions",database=temporary)
-        (target/'restore-verification.txt').write_text('Restore succeeded in isolated database; application-role queries passed.\n'+result)
+        (target/'restore-verification.txt').write_text(f'Restore succeeded in isolated database in {time.monotonic()-started:.2f} seconds. Application-role queries passed.\n'+result)
         print('PASS: backup restored and queried as the application role; live data was preserved.')
     finally:
         pg('DROP DATABASE '+temporary+' WITH (FORCE)')

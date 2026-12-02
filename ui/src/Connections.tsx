@@ -43,17 +43,17 @@ function ConnectionStatus({connection}:{connection:Connection}){
  return <span className="connection-status" data-status={status}><i aria-hidden="true"/>{status}</span>;
 }
 
-export default function Connections({tick,visible=true,projectId=''}:{tick:number;visible?:boolean;projectId?:string}){
+export default function Connections({tick,visible=true,projectId='',itemId='',onSelect}:{tick:number;visible?:boolean;projectId?:string;itemId?:string;onSelect?:(id:string)=>void}){
  const {role}=useSession();
  return <section className="page settings-page connections-page">
-  {role==='ADMIN'?<Manager tick={tick} visible={visible} projectId={projectId}/>:<>
+  {role==='ADMIN'?<Manager tick={tick} visible={visible} projectId={projectId} itemId={itemId} onSelect={onSelect}/>:<>
    <header className="page-head"><div><h1>Connections</h1><p>API access for apps, services, and automation.</p></div></header>
    <div className="notice">An administrator can manage API access.</div>
   </>}
  </section>;
 }
 
-function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId:string}){
+function Manager({tick,visible,projectId,itemId,onSelect}:{tick:number;visible:boolean;projectId:string;itemId:string;onSelect?:(id:string)=>void}){
  const [revision,setRevision]=useState(0),[editing,setEditing]=useState<Connection|null|undefined>();
  const [key,setKey]=useState<{id:string;token:string}|null>(null),[copied,setCopied]=useState(false);
  const [keyAction,setKeyAction]=useState<{type:'reveal'|'rotate';connection:Connection}|null>(null);
@@ -65,6 +65,10 @@ function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId
  const [showRevoked,setShowRevoked]=useState(false);
  const rows:Connection[]=(data??[]).filter((row:Connection)=>(showRevoked||!row.revoked_at)&&(!projectId||row.project_id===projectId));
  const selected=rows.find(row=>row.id===selection);
+ const users=useResource(selected?'access/users':'',tick);
+ const [owner,setOwner]=useState('');
+ useEffect(()=>{if(itemId){setSelection(itemId);setSection('Keys');}},[itemId,projectId]);
+ useEffect(()=>setOwner(selected?.owner_id??''),[selected?.owner_id]);
  const reload=()=>setRevision(value=>value+1);
  const keyPanel=useRef<HTMLHeadingElement>(null);
  const active=useRef(visible);
@@ -97,6 +101,7 @@ function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId
     const id=path.split('/')[1];
     setKey(current=>current?.id===id?null:current);
     setSelection(current=>current===id?null:current);
+    if(itemId===id)onSelect?.('');
    }
    if(showKey&&active.current){setCopied(false);setKey(result);}
    if(method==='POST'&&path==='connections')setSelection(result.id);
@@ -115,7 +120,7 @@ function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId
   <button className="link connection-back" disabled={busy} onClick={()=>{setEditing(undefined);setError('');}}><ArrowLeft size={16}/>API keys</button>
   <header className="page-head"><div><h1>{editing?'Edit connection':'New connection'}</h1><p>{editing?editing.name:'Set model access for an app, service, or automation.'}</p></div></header>
   {error&&<div className="error" role="alert">{error}</div>}
-  <ConnectionForm storageAvailable={storageAvailable} key={editing?.id??'new'} existing={editing} tick={tick} busy={busy}
+  <ConnectionForm storageAvailable={storageAvailable} key={editing?.id??'new'} existing={editing} tick={tick} busy={busy} initialProject={projectId}
    cancel={()=>{setEditing(undefined);setError('');}} save={body=>editing?change('connections/'+editing.id,'PUT',body):change('connections','POST',body,true)}/>
  </>;
 
@@ -146,7 +151,7 @@ function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId
    {rows.length>0?<div className="table-scroll"><table>
     <thead><tr><th scope="col">Connection</th><th scope="col">Default model</th><th scope="col">Status</th><th scope="col">Last used</th><th scope="col">Actions</th></tr></thead>
     <tbody>{rows.map(row=><tr key={row.id} aria-selected={row.id===selection}>
-     <td><button className="link connection-name" aria-current={row.id===selection?'true':undefined} onClick={()=>{setSelection(row.id);setEditing(undefined);}}>{row.name}</button><small>{clients[row.client_type]} · {row.model_access==='all'?'All supported models':row.allowed_models.length+' selected'}</small></td>
+     <td><button className="link connection-name" aria-current={row.id===selection?'true':undefined} onClick={()=>{setSelection(row.id);onSelect?.(row.id);setEditing(undefined);}}>{row.name}</button><small>{clients[row.client_type]} · {row.model_access==='all'?'All supported models':row.allowed_models.length+' selected'}</small></td>
      <td>{row.model??'Caller selects'}</td>
      <td><ConnectionStatus connection={row}/></td>
      <td>{dateTime(row.last_used_at)}</td>
@@ -182,6 +187,17 @@ function Manager({tick,visible,projectId}:{tick:number;visible:boolean;projectId
     {selected.overlap_until&&<div><dt>Previous key accepted until</dt><dd>{dateTime(selected.overlap_until)}</dd></div>}
     <div><dt>Last used</dt><dd>{dateTime(selected.last_used_at)}</dd></div>
    </dl>
+   {!selected.revoked_at&&<details className="box"><summary>Execution identity and ownership</summary>
+    <p>{selected.identity_mode==='service'?'Dedicated service identity':"Owner's account"}{selected.owner?' · '+selected.owner:''}</p>
+    {users.error&&<p role="alert">{users.error}</p>}
+    {Array.isArray(users.data)&&users.data.length>0&&<div className="actions">
+     <label>Connection owner<select value={owner} onChange={e=>setOwner(e.target.value)}><option value="">Select an active administrator</option>
+      {users.data.filter(user=>user.enabled&&user.role==='ADMIN').map(user=><option key={user.id} value={user.id}>{user.username}</option>)}
+     </select></label>
+     <button disabled={busy||!owner||owner===selected.owner_id} onClick={()=>void change('connections/'+selected.id+'/ownership','PUT',{owner_id:owner})}>Transfer ownership</button>
+     {selected.identity_mode!=='service'&&<button disabled={busy||!owner} onClick={()=>void change('connections/'+selected.id+'/ownership','PUT',{owner_id:owner,convert_to_service:true})}>Use dedicated service identity</button>}
+    </div>}
+   </details>}
    <ConnectionProgramScope key={'scope:'+selected.id} id={selected.id} revoked={!!selected.revoked_at}/>
    <ConnectionActivity key={'activity:'+selected.id} connection={selected} tick={tick+revision}/>
   </section>}
@@ -281,7 +297,7 @@ function ApiGuide(){
  </section>;
 }
 
-function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable}:{storageAvailable:boolean;existing:Connection|null;tick:number;busy:boolean;save:(body:unknown)=>void;cancel:()=>void}){
+function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable,initialProject}:{storageAvailable:boolean;initialProject:string;existing:Connection|null;tick:number;busy:boolean;save:(body:unknown)=>void;cancel:()=>void}){
  const {data:projects,error:projectsError}=useResource('projects',tick);
  const {data:agents,error:agentsError}=useResource('agents',tick);
  const {data:destinations,error:destinationsError}=useResource('connections/webhook-destinations',tick);
@@ -292,7 +308,7 @@ function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable}:{stora
  const [allowed,setAllowed]=useState<string[]>(existing?.allowed_models??[]);
  const [model,setModel]=useState(existing?.model??''),[query,setQuery]=useState(''),[selectedOnly,setSelectedOnly]=useState(false);
  const [routing,setRouting]=useState(existing&&!existing.allow_model_choice?'default':'caller');
- const [projectId,setProjectId]=useState(existing?.project_id??''),[agentId,setAgentId]=useState(existing?.agent_id??'');
+ const [projectId,setProjectId]=useState(existing?.project_id??initialProject),[agentId,setAgentId]=useState(existing?.agent_id??'');
  const available:Model[]=(catalog?.models??[]).filter((entry:Model)=>isTextModel(entry)||isEmbeddingModel(entry));
  const models=[...new Set([...available.map(item=>item.name),...allowed,...Object.keys(policies),...(existing?.model?[existing.model]:[])])];
  const all=modelAccess==='all';

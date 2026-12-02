@@ -19,12 +19,12 @@ The baseline audit reviewed release 1.11.0 at ca0cf7a. The running workstation r
 | G13 | Local sessions exclude dedicated service principals. Project grants add collaboration without expanding installation-level authority. | Use separate installations on separate hosts or VMs for different institutions. Organization tenancy and federated identity are pending. |
 | G14 | Dedicated automation identity, transferable ownership and service-scoped execution. Replay and revocation checks use current identity and scope. | Verify external client continuity across owner departure, key rotation and callback retry. |
 | G15 | Optional strict provider metadata and digest admission with concurrency and queue visibility. Local private Ollama adapter remains available. | Verify Windows reachability, restart recovery and capacity at the expected context sizes. |
-| G16 | Stable cursor options on task and chat lists, plus chat exports with source/file references and answer status. | General file/artifact pagination, retention and portable project bundles remain pending. |
+| G16 | Stable cursor options on task, chat, file and artifact lists, plus chat exports with source/file references and answer status. | Configurable retention and portable project bundles remain pending. |
 | G17 | Public build identity, authenticated dependency status, lab protocol/launcher checks, and release gate. | Verify on the target services and configure monitoring for agreed thresholds. |
 | G18 | Guided mission conditions, capability and project handoffs, plus visible prerequisites and factory steps. | Complete a first-time operator walkthrough on the signed-in application. |
 | G19 | Lazy-loads major workspace modules and preserves the existing workbench settings. | Measure real cold load, keyboard focus, zoom, high contrast and small layouts. |
 | G20 | Session startup distinguishes authorization from connectivity failure. Model interruption and timeout feedback retain partial results. | Verify signed-in browser recovery without losing drafts. |
-| G21 | Existing same-host backup and isolated database restore commands remain available. Release evidence identifies the source revision. | Set recovery objectives and complete an encrypted off-host restore with separate key custody. |
+| G21 | Private backup manifests verify file integrity before the same-host restore check, which records elapsed time. Release evidence identifies the source revision. | Set recovery objectives and complete an encrypted off-host restore with separate key custody. |
 | G22 | CI provisions both broker and skill fixture databases and retains Ubuntu, Caddy and Unix gateway checks. | Confirm the GitHub CI run at the reviewed revision, including the Unix socket and installer jobs. |
 
 ## Ubuntu rollout

@@ -8,7 +8,7 @@ import io
 from pathlib import PurePath
 import uuid
 import zipfile
-from fastapi import APIRouter,Depends,File,Form,HTTPException,UploadFile
+from fastapi import APIRouter,Depends,File,Form,HTTPException,Query,UploadFile
 from fastapi.responses import Response
 from urllib.parse import quote
 from . import access,auth,db
@@ -25,14 +25,20 @@ def owned(conn,user,ident,lock=False):
     return row
 
 @router.get('')
-def listing(project_id:uuid.UUID|None=None,user=Depends(auth.session)):
+def listing(project_id:uuid.UUID|None=None,before:uuid.UUID|None=None,q:str=Query('',max_length=160),
+            limit:int=Query(200,ge=1,le=200),user=Depends(auth.session)):
     if project_id is not None:
         with db.connect() as conn: access.project(conn,user,project_id)
     return db.query("""
+        WITH visible AS (
         SELECT id,owner_id,project_id,name,media_type,size_bytes,sha256,status,error,truncated,document_id,created_at,processed_at
         FROM workspace_files f WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=f.project_id AND p.deleted_at IS NOT NULL) AND (owner_id=%s OR %s='ADMIN') AND (%s::uuid IS NULL OR project_id=%s)
-        ORDER BY created_at DESC LIMIT 200
-    """,(user['id'],user['role'],project_id,project_id))
+          AND strpos(lower(name),lower(%s))>0
+        )
+        SELECT * FROM visible
+        WHERE %s::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM visible WHERE id=%s)
+        ORDER BY created_at DESC,id DESC LIMIT %s
+    """,(user['id'],user['role'],project_id,project_id,q,before,before,limit))
 
 
 @router.post('',status_code=201)

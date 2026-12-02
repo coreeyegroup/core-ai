@@ -209,3 +209,18 @@ def test_project_trash_requires_confirmation_and_restores_contents(signed, work)
     assert signed.get('/api/v1/chat/conversations/'+chat).status_code == 200
     assert signed.get('/api/v1/documents/'+source).status_code == 200
     assert signed.get('/api/v1/library/artifacts/'+artifact).status_code == 200
+
+
+def test_workbench_library_cursor_paginates_and_preserves_scope(signed, work):
+    for title in ('First receipt','Second receipt','Other result'):
+        assert signed.post('/api/v1/library/artifacts',json={'title':title,'project_id':work['project_id']}).status_code==201
+        assert signed.post('/api/v1/files',data={'project_id':work['project_id']},
+                           files={'file':(title+'.txt',b'fixture','text/plain')}).status_code==201
+    for path in ('/api/v1/library/artifacts','/api/v1/files'):
+        params={'project_id':work['project_id'],'q':'receipt','limit':1}
+        first=signed.get(path,params=params)
+        assert first.status_code==200 and len(first.json())==1
+        second=signed.get(path,params={**params,'before':first.json()[0]['id']})
+        assert second.status_code==200 and len(second.json())==1
+        assert second.json()[0]['id']!=first.json()[0]['id']
+        assert signed.get(path,params={**params,'before':second.json()[0]['id']}).json()==[]
