@@ -443,3 +443,65 @@ def test_key_rotation_overlap_can_be_ended_before_expiry(signed, work):
     assert signed.post(path+'/end-overlap').status_code == 200
     assert signed.get(models_url, headers=original).status_code == 401
     assert signed.get(models_url, headers=current).status_code == 200
+
+
+def test_service_identity_survives_creator_departure_and_owner_transfer(signed, work):
+    payload = {key: work[key] for key in ('project_id', 'agent_id', 'model')}
+    issued = signed.post('/api/v1/connections', json={
+        **payload, 'name': 'Scheduled service', 'identity_mode': 'service',
+    })
+    assert issued.status_code == 201, issued.text
+    service = issued.json()
+    path = '/api/v1/connections/' + service['id']
+    headers = {'Authorization': 'Bearer ' + service['token']}
+    created = signed.get('/api/v1/connections').json()[0]
+    assert created['identity_mode'] == 'service'
+    assert created['owner'] == 'administrator'
+
+    successor = signed.post('/api/v1/access/users', json={
+        'username': 'successor', 'role': 'ADMIN', 'password': 'fixture-successor-password',
+    }).json()['id']
+    editor = signed.post('/api/v1/access/users', json={
+        'username': 'editor', 'role': 'EDITOR', 'password': 'fixture-editor-password',
+    }).json()['id']
+    first = signed.post(JOBS, json={'request_id': 'before-transfer', 'prompt': 'Run'}, headers=headers)
+    assert first.status_code == 202, first.text
+    assert signed.put(path + '/ownership', json={'owner_id': editor}).status_code == 422
+    assert signed.put(path + '/ownership', json={'owner_id': successor}).status_code == 200
+    db.query("UPDATE users SET enabled=false WHERE username='administrator'")
+    second = signed.post(JOBS, json={'request_id': 'after-transfer', 'prompt': 'Run'}, headers=headers)
+    assert second.status_code == 202, second.text
+    actors = db.query("SELECT DISTINCT u.id,u.is_service FROM runs r JOIN users u ON u.id=r.requested_by WHERE r.connection_id=%s",
+                      (service['id'],))
+    assert len(actors) == 1 and actors[0]['is_service'] and str(actors[0]['id']) != successor
+    assert signed.get(JOBS + '/' + first.json()['id'], headers=headers).status_code == 200
+
+
+def test_webhook_replay_is_idempotent_and_rechecks_scope_after_claim(signed, monkeypatch):
+    from core_ai import webhooks
+
+    monkeypatch.setenv('CORE_AI_WEBHOOK_EVENTS_URL', 'https://receiver.example/webhook')
+    monkeypatch.setenv('CORE_AI_WEBHOOK_EVENTS_SECRET', 'fixture-signing-secret-for-local-tests')
+    issued = signed.post('/api/v1/connections', json={
+        'name': 'Sender', 'model': 'local:chat', 'webhook_destination': 'EVENTS',
+    }).json()
+    headers = {'Authorization': 'Bearer ' + issued['token']}
+    job = signed.post(JOBS, headers=headers, json={'request_id': 'fixture', 'prompt': 'test'}).json()['id']
+    worker.claim()
+    worker.finish(job, 'SUCCEEDED', output='fixture output')
+    path = f"/api/v1/connections/{issued['id']}"
+    replay = path + '/jobs/' + job + '/webhook/replay'
+    db.query("UPDATE automation_webhook_deliveries SET status='FAILED',attempts=3 WHERE run_id=%s", (job,))
+    first = signed.post(replay, json={'request_id': 'reviewed-replay'})
+    assert first.status_code == 202, first.text
+    assert signed.post(replay, json={'request_id': 'reviewed-replay'}).json() == first.json()
+    assert signed.post(replay, json={'request_id': 'different-replay'}).status_code == 409
+    item = webhooks.claim()
+    assert item and item['attempts'] == 1
+    assert signed.put(path + '/pause', json={'paused': True}).status_code == 200
+
+    def receiver(*args, **kwargs):
+        raise AssertionError('A paused connection cannot deliver a claimed event.')
+
+    monkeypatch.setattr(webhooks.httpx, 'Client', receiver)
+    assert webhooks.deliver(item, webhooks.destinations()) == 'CANCELLED'

@@ -78,3 +78,42 @@ def test_catalog_uses_reported_capabilities_without_hiding_unknown_models(signed
     assert {m['name']:m['capabilities'] for m in result['models']}=={
         'local:chat':['completion'],'local:vector':['embedding'],'local:unknown':None,
     }
+
+
+def test_workspace_task_request_replay(signed, work):
+    from uuid import uuid4
+
+    submission = {**work, 'request_id': str(uuid4())}
+    first = signed.post('/api/v1/runs', json=submission)
+    same = signed.post('/api/v1/runs', json=submission)
+    altered = signed.post('/api/v1/runs', json={**submission, 'prompt': 'different input'})
+    assert first.status_code == same.status_code == 201
+    assert first.json()['id'] == same.json()['id']
+    assert altered.status_code == 409
+
+
+def test_project_agent_grant_is_use_only_and_versioned(signed, work):
+    from uuid import UUID, uuid4
+    from core_ai import access
+
+    project = UUID(work['project_id'])
+    profile = UUID(work['agent_id'])
+    grant = f'/api/v1/projects/{project}/agents/{profile}'
+    colleague = {'id': uuid4(),'role': 'EDITOR'}
+    with db.connect() as conn:
+        conn.execute("INSERT INTO users(id,username,password_hash,role) VALUES (%s,%s,'fixture','EDITOR')",
+                     (colleague['id'],str(colleague['id'])))
+        conn.execute("INSERT INTO project_members VALUES (%s,%s,'EDITOR')",(project,colleague['id']))
+
+    from fastapi import HTTPException
+    import pytest
+    with db.connect() as conn, pytest.raises(HTTPException):
+        access.agent_for_project(conn,colleague,profile,project)
+    assert signed.put(grant,json={'version':1}).status_code == 200
+    with db.connect() as conn:
+        assert access.agent_for_project(conn,colleague,profile,project)['id'] == profile
+        with pytest.raises(HTTPException):
+            access.agent(conn,colleague,profile)
+    assert signed.delete(grant).status_code == 200
+    with db.connect() as conn, pytest.raises(HTTPException):
+        access.agent_for_project(conn,colleague,profile,project)

@@ -209,3 +209,37 @@ def test_project_trash_requires_confirmation_and_restores_contents(signed, work)
     assert signed.get('/api/v1/chat/conversations/'+chat).status_code == 200
     assert signed.get('/api/v1/documents/'+source).status_code == 200
     assert signed.get('/api/v1/library/artifacts/'+artifact).status_code == 200
+
+
+def test_workbench_library_cursor_paginates_and_preserves_scope(signed, work):
+    for title in ('First receipt','Second receipt','Other result'):
+        assert signed.post('/api/v1/library/artifacts',json={'title':title,'project_id':work['project_id']}).status_code==201
+        assert signed.post('/api/v1/files',data={'project_id':work['project_id']},
+                           files={'file':(title+'.txt',b'fixture','text/plain')}).status_code==201
+    for path in ('/api/v1/library/artifacts','/api/v1/files'):
+        params={'project_id':work['project_id'],'q':'receipt','limit':1}
+        first=signed.get(path,params=params)
+        assert first.status_code==200 and len(first.json())==1
+        second=signed.get(path,params={**params,'before':first.json()[0]['id']})
+        assert second.status_code==200 and len(second.json())==1
+        assert second.json()[0]['id']!=first.json()[0]['id']
+        assert signed.get(path,params={**params,'before':second.json()[0]['id']}).json()==[]
+
+
+def test_shared_agent_can_start_project_chat_without_exposing_instructions(signed, work):
+    editor,_=account(signed)
+    project,profile=work['project_id'],work['agent_id']
+    try:
+        assert signed.put(f'/api/v1/projects/{project}/members',json={'username':'editor','role':'EDITOR'}).status_code==200
+        grant=f'/api/v1/projects/{project}/agents/{profile}'
+        assert signed.put(grant,json={'version':1}).status_code==200
+        visible=editor.get('/api/v1/agents',params={'project_id':project}).json()
+        assert visible[0]['id']==profile and visible[0]['editable'] is False
+        assert 'instructions' not in visible[0] and 'program_scope' not in visible[0]
+        conversation=editor.post('/api/v1/chat/conversations',json={'project_id':project,'agent_id':profile,'model':work['model']})
+        assert conversation.status_code==201,conversation.text
+        assert editor.post('/api/v1/skills/chat/preview',json={'project_id':project,'agent_id':profile}).status_code==200
+        assert signed.delete(grant).status_code==200
+        assert editor.post('/api/v1/skills/chat/preview',json={'project_id':project,'agent_id':profile}).status_code==404
+    finally:
+        editor.close()

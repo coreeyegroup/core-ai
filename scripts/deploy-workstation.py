@@ -4,6 +4,7 @@ import base64
 import datetime
 import fnmatch
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -137,7 +138,7 @@ def site_import(original,caddyfile=CADDY,site=SITE):
 def route_text(source,host):
     return MARKER+(source/'deploy/workstation.Caddyfile').read_text().replace('DOMAIN',domain(host),1)
 
-def install_route(source,host):
+def install_route(source,host,*,maintenance=False):
     original=CADDY.read_text()
     old=SITE.read_text() if SITE.exists() else None
     if old is not None and not old.startswith('# Managed by CORE-AI'):
@@ -148,7 +149,10 @@ def install_route(source,host):
             if re.search(r'(?m)^\s*'+re.escape(host)+r'(?:\s|\{)',f.read_text()):
                 raise ValueError('Domain already configured outside the managed CORE-AI site.')
     SITE.parent.mkdir(parents=True,exist_ok=True)
-    SITE.write_text(route_text(source,host))
+    rendered=route_text(source,host)
+    if maintenance:
+        rendered=MARKER+domain(host)+' {\n  header Cache-Control no-store\n  respond "CORE-AI maintenance in progress" 503\n}\n'
+    SITE.write_text(rendered)
     CADDY.write_text(site_import(original))
     try:
         run('caddy','validate','--config',str(CADDY),'--adapter','caddyfile')
@@ -206,11 +210,33 @@ def get_json(url):
     with opener.open(url,timeout=5) as response:
         return json.load(response)
 
-def wait_ready():
+def release_revision(release):
+    revision=(release/'source-commit').read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{40}',revision):
+        raise ValueError('Missing or malformed release revision.')
+    return revision
+
+def migration_ledger(release):
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted((release/'backend/sql').glob('*.sql'))
+    }
+
+def verify_migration_ledger(release,password):
+    expected=migration_ledger(release)
+    applied=dict(line.split(':',1) for line in pg(
+        "SELECT name||':'||checksum FROM schema_migrations ORDER BY name",password,DATABASE).splitlines())
+    if not expected or any(applied.get(name)!=digest for name,digest in expected.items()):
+        raise RuntimeError('CORE-AI migration ledger does not match this release.')
+    print('CORE-AI release migration ledger verified:',len(expected),'migrations')
+
+def wait_ready(expected_revision=None):
     for _ in range(40):
         try:
             d=get_json(f'http://127.0.0.1:{PORT}/health')
             if d.get('project_id')=='core-ai' and d.get('database_connected'):
+                if expected_revision and d.get('revision')!=expected_revision:
+                    raise ValueError('The running API does not match the built source revision.')
                 try:
                     get_json(f'http://127.0.0.1:{PORT}/api/v1/projects')
                 except urllib.error.HTTPError as e:
@@ -219,7 +245,49 @@ def wait_ready():
                 raise ValueError('Anonymous project access was not rejected.')
         except (OSError,ValueError):
             time.sleep(.5)
-    raise RuntimeError('CORE-AI health/authentication check failed. Routing was not switched.')
+    raise RuntimeError('CORE-AI health, source revision or authentication check failed. Routing was not switched.')
+
+def verify_lab(release,revision,required):
+    if not required:
+        return
+    run('systemctl','is-active','--quiet','core-ai-lab-gateway')
+    backend_python(release,'''from core_ai import program_gateway
+import sys
+details=program_gateway.health()
+if not details['launcher_ready'] or details['release_revision']!=sys.stdin.read().strip():
+    raise SystemExit('CORE-AI gateway runtime or source revision does not match this release.')
+print('CORE-AI gateway protocol, launcher and source revision verified.')
+''',stdin=revision)
+
+def snapshot_digest(path):
+    digest=hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda:stream.read(1024*1024),b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot_files(target):
+    required=('core_ai.dump','workstation.env','release')
+    names=required+(('core-ai.caddy',) if (target/'core-ai.caddy').is_file() else ())
+    if any(not (target/name).is_file() or (target/name).is_symlink() for name in names):
+        raise ValueError('Snapshot is missing required private files or contains a symbolic link.')
+    return names
+
+
+def write_snapshot_manifest(target):
+    files={name:snapshot_digest(target/name) for name in snapshot_files(target)}
+    write_private(target/'manifest.json',json.dumps({'format':1,'sha256':files},sort_keys=True)+'\n')
+
+
+def verify_snapshot(target):
+    manifest=json.loads((target/'manifest.json').read_text())
+    if manifest.get('format')!=1 or set(manifest.get('sha256',{}))!=set(snapshot_files(target)):
+        raise ValueError('Snapshot manifest does not match its files.')
+    for name,expected in manifest['sha256'].items():
+        if snapshot_digest(target/name)!=expected:
+            raise ValueError('Snapshot integrity check failed for '+name+'.')
+
 
 def backup(source):
     target=source/'backups'/('workstation-'+stamp())
@@ -239,12 +307,15 @@ def backup(source):
     if SITE.exists():
         shutil.copy2(SITE,target/'core-ai.caddy')
     (target/'release').write_text(str((BASE/'current').resolve())+'\n')
+    write_snapshot_manifest(target)
     print('Private PostgreSQL/config backup:',target)
     return target
 
 def verify_backup(source):
     """Restore a fresh snapshot into an isolated temporary database, then drop it."""
     target=backup(source)
+    verify_snapshot(target)
+    started=time.monotonic()
     temporary='core_ai_verify_'+secrets.token_hex(6)
     pg('CREATE DATABASE '+temporary+' OWNER '+ROLE)
     try:
@@ -253,7 +324,7 @@ def verify_backup(source):
                 '-w','-h','/var/run/postgresql','-p',str(PGPORT),'-d',temporary,
                 '--exit-on-error','--no-owner','--no-privileges','--role='+ROLE,stdin=incoming)
         result=pg("SET ROLE "+ROLE+"; SELECT count(*) FROM schema_migrations; SELECT count(*) FROM users; SELECT count(*) FROM projects; SELECT count(*) FROM artifact_versions",database=temporary)
-        (target/'restore-verification.txt').write_text('Restore succeeded in isolated database; application-role queries passed.\n'+result)
+        (target/'restore-verification.txt').write_text(f'Restore succeeded in isolated database in {time.monotonic()-started:.2f} seconds. Application-role queries passed.\n'+result)
         print('PASS: backup restored and queried as the application role; live data was preserved.')
     finally:
         pg('DROP DATABASE '+temporary+' WITH (FORCE)')
@@ -261,6 +332,7 @@ def verify_backup(source):
 def deploy(release,source,args):
     if not re.fullmatch(r'/opt/core-ai/releases/[A-Za-z0-9_-]+',str(release)) or not (release/'ui/index.html').is_file():
         raise ValueError('Build a CORE-AI release first.')
+    revision=release_revision(release)
     oldcfg=load_env() if ENV.exists() else {}
     legacy=parse_env(source/'config.env') if (source/'config.env').exists() else {}
     host=domain(args.domain or oldcfg.get('CORE_AI_ORIGIN','').removeprefix('https://') or legacy.get('CORE_DOMAIN') or input('Dashboard domain: ').strip().lower())
@@ -272,6 +344,8 @@ def deploy(release,source,args):
     if ENV.exists():
         backup(source)
     cfg=database_setup('https://'+host,model_url)
+    if args.require_lab:
+        cfg['CORE_AI_REQUIRE_LAB']='1'
     cfg['CORE_AI_VPS_ENDPOINT']=args.endpoint or oldcfg.get('CORE_AI_VPS_ENDPOINT') or legacy.get('CORE_VPS_ENDPOINT') or input('Reachable VPS IPv4 or DNS name (WireGuard): ').strip()
     sys.path.insert(0,str(source/'scripts'))
     import network
@@ -283,7 +357,9 @@ def deploy(release,source,args):
     # Release becomes immutable to the application account before execution.
     run('chown','-R','root:root',str(release))
     backend_python(release,"from pathlib import Path; from core_ai import db; db.migrate(Path('"+str(release/ 'backend/sql')+"'))")
-    count=pg('SELECT count(*) FROM users',cfg['CORE_AI_DATABASE_URL'].split(':',2)[2].split('@')[0],DATABASE)
+    password=urlsplit(cfg['CORE_AI_DATABASE_URL']).password
+    verify_migration_ledger(release,password)
+    count=pg('SELECT count(*) FROM users',password,DATABASE)
     if count=='0':
         username=legacy.get('CORE_ADMIN_USERNAME') or input('CORE-AI administrator username: ').strip().lower()
         if not re.fullmatch(r'[a-z][a-z0-9_@.\-]{1,63}',username):
@@ -330,22 +406,27 @@ def deploy(release,source,args):
     for p,body in saved.items():
         if body:
             (archive/p.name).write_bytes(body)
+    verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
     try:
+        if oldsite:
+            install_route(source,host,maintenance=True)
         for i,p in enumerate(units):
             p.write_text(service_text(release,worker=i==1))
         run('systemctl','daemon-reload')
+        run('systemctl','restart','core-ai-api')
+        wait_ready(revision)
         restart_after=datetime.datetime.now(datetime.timezone.utc).isoformat()
-        run('systemctl','restart','core-ai-api','core-ai-worker')
-        wait_ready()
+        run('systemctl','restart','core-ai-worker')
         # Worker heartbeat proves queue service startup rather than only HTTP startup.
         for n in range(20):
             run('systemctl','is-active','--quiet','core-ai-worker')
-            heartbeat=pg("SELECT count(*) FROM worker_status WHERE heartbeat>'"+restart_after+"'::timestamptz AND heartbeat>now()-interval '20 seconds'",cfg['CORE_AI_DATABASE_URL'].split(':',2)[2].split('@')[0],DATABASE)
+            heartbeat=pg("SELECT count(*) FROM worker_status WHERE id='main' AND heartbeat>'"+restart_after+"'::timestamptz AND heartbeat>now()-interval '20 seconds'",urlsplit(cfg['CORE_AI_DATABASE_URL']).password,DATABASE)
             if heartbeat=='1':
                 break
             if n==19:
                 raise RuntimeError('Task worker did not become ready.')
             time.sleep(.5)
+        verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
         for p,target in ((current,release),(frontend,release/'ui')):
             temp=p.with_name(p.name+'.next')
             temp.unlink(missing_ok=True)
@@ -417,21 +498,30 @@ def main():
         elif action=='verify-backup':
             verify_backup(source)
         elif action=='publish':
-            wait_ready()
-            install_route(source,load_env()['CORE_AI_ORIGIN'].removeprefix('https://'))
+            revision=release_revision(release)
+            wait_ready(revision)
+            cfg=load_env()
+            from urllib.parse import urlsplit
+            verify_migration_ledger(release,urlsplit(cfg['CORE_AI_DATABASE_URL']).password)
+            verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
+            install_route(source,cfg['CORE_AI_ORIGIN'].removeprefix('https://'))
             print('Caddy route validated and reloaded. Verify public HTTPS with ./core-ai doctor.')
         elif action=='test-model':
             backend_python(release,"from core_ai import models; import httpx; c=models.config(); r=httpx.post(c['endpoint']+'/api/generate',json={'model':c['model'],'prompt':'Reply with OK.','stream':False,'options':{'num_predict':32}},timeout=180,trust_env=False); r.raise_for_status(); x=r.json(); assert not x.get('error') and (x.get('response') or x.get('thinking')); print('PASS: model generation from native CORE-AI backend')")
         elif action=='doctor':
-            wait_ready()
-            print('CORE-AI API, database and anonymous-access protection: healthy')
+            revision=release_revision(release)
+            wait_ready(revision)
+            print('CORE-AI API, database and anonymous-access protection: healthy',revision)
             for service in ('core-ai-api','core-ai-worker'):
                 run('systemctl','is-active',service)
             backend_python(release,"from core_ai import models,db; r=db.query(\"SELECT heartbeat>now()-interval '20 seconds' AS online FROM worker_status WHERE id='main'\",one=True); print('Worker heartbeat:', 'online' if r and r['online'] else 'OFFLINE'); x=models.list_models(); print('Ollama reachable; installed models:',len(x['models']))")
             cfg=load_env()
+            from urllib.parse import urlsplit
+            verify_migration_ledger(release,urlsplit(cfg['CORE_AI_DATABASE_URL']).password)
+            verify_lab(release,revision,cfg.get('CORE_AI_REQUIRE_LAB')=='1')
             try:
                 result=get_json(cfg['CORE_AI_ORIGIN']+'/api/workstation')
-                assert result['project_id']=='core-ai'
+                assert result['project_id']=='core-ai' and result.get('revision')==revision
                 print('Public HTTPS and CORE-AI identity: verified')
             except Exception:
                 print('PENDING: public HTTPS. Check domain DNS and inbound TCP 80/443.')
@@ -442,6 +532,7 @@ def main():
     parser.add_argument('--domain')
     parser.add_argument('--model-host')
     parser.add_argument('--endpoint')
+    parser.add_argument('--require-lab',action='store_true')
     args=parser.parse_args()
     deploy(args.release.resolve(),args.source.resolve(),args)
 

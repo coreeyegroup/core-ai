@@ -62,7 +62,7 @@ def submit(body:Submit,request:Request):
                  FROM program_jobs WHERE connection_id=%s""",(c["id"],)).fetchone()
             if usage["recent"]>=c["requests_per_minute"]:raise HTTPException(429,"Connection rate limit reached.")
             if usage["pending"]>=c["max_pending"]:raise HTTPException(409,"Connection queue full.")
-        user={"id":c["created_by"],"role":c["role"]}
+        user=connections.actor(c)
         return {"id":program_jobs.insert(conn,user,program_gateway.RunInput(recipe=body.recipe,values=body.values),body.request_id,c["project_id"],pin,connection_id=c["id"])}
 
 @router.get("/automation/programs/jobs/{ident}")
@@ -72,7 +72,7 @@ def detail(ident:uuid.UUID,request:Request):
         if not c["can_read"]:raise HTTPException(403,"Reading disabled.")
         row=conn.execute("SELECT id,recipe,project_id,status,result,error,error_code,created_at,finished_at FROM program_jobs WHERE id=%s AND connection_id=%s",(ident,c["id"])).fetchone()
         if not row or row["project_id"]!=c["project_id"]:raise HTTPException(404,"Program job not found.")
-        if row["project_id"]:access.project(conn,{"id":c["created_by"],"role":c["role"]},row["project_id"])
+        if row["project_id"]:access.project(conn,connections.actor(c),row["project_id"])
         return row
 
 @router.post("/automation/programs/jobs/{ident}/cancel")

@@ -14,7 +14,7 @@ command -v prlimit >/dev/null
 getent group core-ai >/dev/null
 getent group docker >/dev/null
 [[ -d "$HOME/core-ai-lab/reports" ]]
-python3 lab/gateway.py --catalog | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d["programs"]; print("Qualified",sum(x["state"]=="qualified-receipt" for x in p),"/",len(p)); sys.exit(not p or any(x["state"]!="qualified-receipt" for x in p))'
+python3 lab/gateway.py --catalog | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d["programs"]; print("Reviewed recipes",len(p)); sys.exit(not p or any(x["state"] not in ("qualified-receipt","operator-disabled") for x in p))'
 sudo systemd-analyze verify deploy/core-ai-lab-gateway.service
 UNIT=/etc/systemd/system/core-ai-lab-gateway.service
 if sudo test -e "$UNIT"; then
@@ -32,7 +32,7 @@ for i in $(seq 1 20); do
     sleep 1
 done
 sudo -u core-ai python3 -c '
-import json,socket
+import json,socket,sys
 def call(body,timeout):
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
@@ -41,14 +41,19 @@ def call(body,timeout):
         with s.makefile("rb") as f: d=json.loads(f.readline())
     assert d["ok"],d
     return d["data"]
+health=call({"action":"health"},4)
+assert health["launcher_ready"] and health["release_revision"]==sys.argv[1],health
 catalog=call({"action":"catalog"},45)
-assert all(p["state"]=="qualified-receipt" for p in catalog["programs"])
+assert all(p["state"] in ("qualified-receipt","operator-disabled") for p in catalog["programs"])
+if any(p["id"]=="position-sizing" and p["state"]=="operator-disabled" for p in catalog["programs"]):
+    print("Gateway protocol and launcher verified. Numeric dispatch is disabled by operator policy.")
+    sys.exit(0)
 result=call({"action":"run","recipe":"position-sizing","values":[10000,.01,100,95,0,0],"extension":None,"file_data":None},150)
 assert result["state"]=="succeeded" and result["result"]["units"]==20,result
 print("Gateway catalog and actual position-sizing execution PASS:",result["id"])
-'
+' "$(git rev-parse HEAD)"
 # Existing installer owns backup, schema migration, release and rollback.
 cd "$APP"
-bash scripts/install-workstation.sh
+bash scripts/install-workstation.sh --require-lab
 sudo systemctl is-active core-ai-api core-ai-worker core-ai-lab-gateway
 echo 'Open CORE-AI > Tools, then enable program.list/program.run in Agents for Chat/Tasks.'

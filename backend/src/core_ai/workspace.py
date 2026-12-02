@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 import uuid
-from fastapi import APIRouter,Depends,HTTPException
+from fastapi import APIRouter,Depends,HTTPException,Query
 from pydantic import BaseModel,Field,field_validator
 from typing import Literal
 from . import access,auth,db
@@ -119,7 +119,7 @@ def project_connections(ident: uuid.UUID, user=Depends(auth.session)):
 def members(ident:uuid.UUID,user=Depends(auth.session)):
     with db.connect() as conn:
         access.project(conn,user,ident)
-        return conn.execute('SELECT m.*,u.username FROM project_members m JOIN users u ON u.id=m.user_id WHERE project_id=%s ORDER BY u.username',(ident,)).fetchall()
+        return conn.execute('SELECT m.*,u.username FROM project_members m JOIN users u ON u.id=m.user_id WHERE project_id=%s AND NOT u.is_service ORDER BY u.username',(ident,)).fetchall()
 
 class Membership(BaseModel):
     username:str=Field(min_length=2,max_length=64)
@@ -130,7 +130,7 @@ def add_member(ident:uuid.UUID,body:Membership,user=Depends(auth.session)):
     with db.connect() as conn:
         p=access.project(conn,user,ident,True)
         if user['role']!='ADMIN' and p['owner_id']!=user['id']:raise HTTPException(403,'Project owner access is required.')
-        target=conn.execute('SELECT id FROM users WHERE username=%s AND enabled',(body.username,)).fetchone()
+        target=conn.execute('SELECT id FROM users WHERE username=%s AND enabled AND NOT is_service',(body.username,)).fetchone()
         if not target:raise HTTPException(422,'Active account not found.')
         if target['id']==p['owner_id']:raise HTTPException(409,'The owner membership cannot be replaced.')
         conn.execute('INSERT INTO project_members VALUES (%s,%s,%s) ON CONFLICT(project_id,user_id) DO UPDATE SET role=excluded.role',(ident,target['id'],body.role))
@@ -154,7 +154,7 @@ def source(ident:uuid.UUID,version:int|None=None,user=Depends(auth.session)):
         if not row:raise HTTPException(404,'Source not found.')
         access.project(conn,user,row['project_id'])
         if version is not None:
-            prior=conn.execute('SELECT title,content FROM document_versions WHERE document_id=%s AND version=%s',(ident,version)).fetchone()
+            prior=conn.execute('SELECT title,content,version FROM document_versions WHERE document_id=%s AND version=%s',(ident,version)).fetchone()
             if not prior:raise HTTPException(404,'Source version not found.')
             row.update(prior)
         row['versions']=conn.execute('SELECT version,created_at FROM document_versions WHERE document_id=%s ORDER BY version DESC',(ident,)).fetchall()
@@ -239,15 +239,20 @@ def new_artifact(conn,user,body):
     return ident
 
 @router.get('/library/artifacts')
-def artifact_list(source_message_id:uuid.UUID|None=None,project_id:uuid.UUID|None=None,user=Depends(auth.session)):
+def artifact_list(source_message_id:uuid.UUID|None=None,project_id:uuid.UUID|None=None,before:uuid.UUID|None=None,
+                  q:str=Query('',max_length=200),limit:int=Query(200,ge=1,le=200),user=Depends(auth.session)):
     if project_id is not None:
         with db.connect() as conn: access.project(conn,user,project_id)
-    return db.query('''SELECT a.*,u.username AS owner FROM workspace_artifacts a JOIN users u ON u.id=a.owner_id
+    return db.query('''WITH visible AS (SELECT a.*,u.username AS owner FROM workspace_artifacts a JOIN users u ON u.id=a.owner_id
         WHERE (a.owner_id=%s OR %s='ADMIN' OR (a.visibility='PROJECT' AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=a.project_id AND m.user_id=%s)))
         AND (%s::uuid IS NULL OR (a.owner_id=%s AND a.source_message_id=%s))
         AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=a.project_id AND p.deleted_at IS NOT NULL)
         AND (%s::uuid IS NULL OR a.project_id=%s)
-        ORDER BY a.updated_at DESC LIMIT 200''',(user['id'],user['role'],user['id'],source_message_id,user['id'],source_message_id,project_id,project_id))
+        AND strpos(lower(a.title),lower(%s))>0)
+        SELECT * FROM visible
+        WHERE %s::uuid IS NULL OR (updated_at,id)<(SELECT updated_at,id FROM visible WHERE id=%s)
+        ORDER BY updated_at DESC,id DESC LIMIT %s''',
+        (user['id'],user['role'],user['id'],source_message_id,user['id'],source_message_id,project_id,project_id,q,before,before,limit))
 
 @router.post('/library/artifacts',status_code=201)
 def artifact_create(body:Artifact,user=Depends(auth.session)):
@@ -290,7 +295,7 @@ class NewUser(BaseModel):
 @router.get('/access/users')
 def users(user=Depends(auth.session)):
     access.admin(user)
-    return db.query('SELECT id,username,role,enabled,created_at FROM users ORDER BY created_at')
+    return db.query('SELECT id,username,role,enabled,created_at FROM users WHERE NOT is_service ORDER BY created_at')
 
 @router.post('/access/users',status_code=201)
 def create_user(body:NewUser,user=Depends(auth.session)):
@@ -310,7 +315,7 @@ def user_state(ident:uuid.UUID,body:UserState,user=Depends(auth.session)):
     access.admin(user)
     if ident==user['id'] and (not body.enabled or body.role!='ADMIN'):raise HTTPException(409,'Keep your own administrator access. Use another administrator for this change.')
     with db.connect() as conn:
-        if not conn.execute('UPDATE users SET role=%s,enabled=%s WHERE id=%s RETURNING id',(body.role,body.enabled,ident)).fetchone():raise HTTPException(404,'Account not found.')
+        if not conn.execute('UPDATE users SET role=%s,enabled=%s WHERE id=%s AND NOT is_service RETURNING id',(body.role,body.enabled,ident)).fetchone():raise HTTPException(404,'Account not found.')
         conn.execute('DELETE FROM sessions WHERE user_id=%s',(ident,))
         db.event('account.access_changed',user['id'],{'user_id':str(ident),'role':body.role,'enabled':body.enabled},conn=conn)
     return {'ok':True}

@@ -36,7 +36,7 @@ def origin_check(request):
 def session(request: Request):
     token = request.cookies.get(COOKIE, '')
     row = db.query('''SELECT u.id, u.username, u.role, s.csrf FROM sessions s JOIN users u ON u.id=s.user_id
-        WHERE s.token_hash=%s AND s.expires_at>now() AND u.enabled''', (token_hash(token),), one=True)
+        WHERE s.token_hash=%s AND s.expires_at>now() AND u.enabled AND NOT u.is_service''', (token_hash(token),), one=True)
     if not row:
         raise HTTPException(401, 'Sign in to CORE-AI.')
     if request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -58,7 +58,7 @@ def seed(username, password):
 
 def checked_account(conn, username, password, denied_action):
     # A fixed dummy scrypt workload also runs for unknown usernames.
-    row = conn.execute('SELECT * FROM users WHERE username=%s FOR UPDATE', (username,)).fetchone()
+    row = conn.execute('SELECT * FROM users WHERE username=%s AND NOT is_service FOR UPDATE', (username,)).fetchone()
     valid = password_ok(password, row['password_hash'] if row else 'scrypt$missing$' + '0'*128)
     locked = row and row['locked_until'] and row['locked_until'] > datetime.now(timezone.utc)
     if not row or not row['enabled'] or locked or not valid:

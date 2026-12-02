@@ -38,8 +38,43 @@ def list_models():
     with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
         response = client.get(cfg['endpoint'] + '/api/tags')
         response.raise_for_status()
-        items = response.json().get('models', [])
+        items = response.json()['models']
+        if not isinstance(items, list) or any(not isinstance(item,dict) or not isinstance(item.get('name'),str) for item in items):
+            raise ValueError('Invalid model catalog from provider.')
     return {'available': True, 'models': items, 'config': cfg}
+
+def provider_status():
+    """Observe this provider without starting inference or exposing endpoint configuration."""
+    endpoint = config()['endpoint']
+    state = {'state': 'online', 'version': None, 'loaded_models': None}
+    with httpx.Client(timeout=2, trust_env=False, follow_redirects=False) as client:
+        for route in ('tags', 'version', 'ps'):
+            try:
+                response = client.get(f'{endpoint}/api/{route}')
+                if response.status_code in (429, 503):
+                    return {**state, 'state': 'overloaded'}
+                response.raise_for_status()
+                payload = response.json()
+                if route == 'version':
+                    version = payload['version']
+                    if not isinstance(version, str):
+                        raise ValueError('Invalid provider version.')
+                    state['version'] = version[:64]
+                else:
+                    reported = payload['models']
+                    if not isinstance(reported, list) or any(not isinstance(item, dict) for item in reported):
+                        raise ValueError('Invalid provider model inventory.')
+                    if route == 'ps':
+                        fields = ('name', 'digest', 'size', 'size_vram', 'context_length')
+                        state['loaded_models'] = [{key: value for key, value in item.items()
+                            if key in fields and type(value) in (str, int)} for item in reported[:32]]
+            except (httpx.RequestError, httpx.InvalidURL):
+                if route == 'tags':
+                    return {**state, 'state': 'disconnected'}
+                state['state'] = 'degraded'
+            except (httpx.HTTPStatusError, KeyError, TypeError, ValueError):
+                state['state'] = 'degraded'
+    return state
 
 
 @lru_cache(maxsize=256)
@@ -89,9 +124,10 @@ def inspect_model(name):
             'license':data.get('license','')[:20000]}
 
 
-def metrics(data,started):
-    import time
+def metrics(data,started,*,first_token_at=None):
     result={'duration_ms':round((time.monotonic()-started)*1000)}
+    if first_token_at is not None:
+        result['first_token_ms'] = round((first_token_at-started)*1000)
     for key in ('eval_count','eval_duration','prompt_eval_count','prompt_eval_duration','load_duration','total_duration'):
         value=data.get(key)
         if isinstance(value,(int,float)) and value>=0:result[key]=value

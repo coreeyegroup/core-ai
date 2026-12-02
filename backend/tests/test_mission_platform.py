@@ -145,3 +145,80 @@ def test_generation_model_admission():
     from core_ai import execution_policy
     with pytest.raises(ValueError,match="embedding-only"):
         execution_policy.admit_model("nomic-embed-text",execution_policy.Policy())
+
+
+def test_mission_reads_structured_agent_output_and_deduplicates_start(signed, work):
+    from core_ai import missions, program_jobs
+
+    plan = {"title": "Sizing", "objective": "Pass a validated number", "project_id": work["project_id"],
+            "steps": [{"id": "estimate", "kind": "agent", "agent_id": work["agent_id"],
+                       "model": work["model"], "prompt": "Return the available amount",
+                       "output_contract": {"version": 1, "fields": {"amount": "number"}}},
+                      {"id": "size", "kind": "program", "recipe": "position-sizing",
+                       "depends_on": ["estimate"], "values": [
+                           {"$step": "estimate", "path": ["amount"], "type": "number", "version": 1},
+                           .01, 100, 95, 0, 0]}]}
+    saved = signed.post("/api/v1/missions", json=plan)
+    assert saved.status_code == 201, saved.text
+    start = "/api/v1/missions/" + saved.json()["id"] + "/start"
+    payload = {"version": 1, "request_id": str(uuid.uuid4())}
+    with patch.object(program_gateway, "get_catalog", return_value=catalog()):
+        launched = signed.post(start, json=payload)
+    assert launched.status_code == 201, launched.text
+    ident = launched.json()["id"]
+    with patch.object(program_gateway, "get_catalog", side_effect=AssertionError("replay must not fetch catalog")):
+        assert signed.post(start, json=payload).json()["id"] == ident
+        assert signed.post(start, json={**payload, "version": 2}).status_code == 409
+    missions.advance()
+    child = worker.claim()
+    assert "JSON object" in child["prompt"]
+    worker.finish(child["id"], "SUCCEEDED", output='{"amount": 10000}')
+    missions.advance()
+    missions.advance()
+    job = program_jobs.claim()
+    assert job["input_data"]["values"][0] == 10000
+    history = signed.get("/api/v1/missions/runs/" + ident).json()["history"]
+    assert history[0]["output_contract_version"] == 1
+
+
+def test_mission_output_contract_rejects_wrong_type_and_keeps_child_output(signed, work):
+    from core_ai import missions
+
+    plan = {"title":"Check", "objective":"Check type", "project_id":work["project_id"],
+            "steps":[{"id":"a","kind":"agent","agent_id":work["agent_id"],"model":work["model"],
+                      "prompt":"Return the verdict", "output_contract":{"version":1,"fields":{"ok":"boolean"}}}]}
+    template = signed.post("/api/v1/missions", json=plan).json()["id"]
+    ident = signed.post("/api/v1/missions/"+template+"/start", json={"version":1}).json()["id"]
+    missions.advance()
+    child = worker.claim()
+    worker.finish(child["id"], "SUCCEEDED", output='{"ok": 1}')
+    missions.advance()
+    result = signed.get("/api/v1/missions/runs/"+ident).json()
+    assert result["status"] == "FAILED"
+    assert "output contract" in result["error"]
+    assert signed.get("/api/v1/runs/"+str(child["id"])).json()["output"] == '{"ok": 1}'
+
+
+def test_factory_test_before_enable(signed, work):
+    source = signed.post("/api/v1/runs", json=work).json()["id"]
+    draft = {"name":"Generated reviewer","instructions":"Respond to the sample only"}
+    db.query("UPDATE runs SET status='SUCCEEDED',output=%s WHERE id=%s",(json.dumps(draft),source))
+    record = signed.post("/api/v1/agent-factory/drafts", json={"run_id":source}).json()
+    path = "/api/v1/agent-factory/drafts/" + record["id"]
+    review = {"digest":record["digest"]}
+    agent = signed.post(path+"/publish",json=review).json()["id"]
+    assert signed.post(path+"/enable",json=review).status_code == 409
+    assert signed.post("/api/v1/runs",json={**work,"agent_id":agent}).status_code == 422
+    body = {**review,"model":work["model"],"prompt":"Review this inert fixture",
+            "request_id":str(uuid.uuid4())}
+    submission = signed.post(path+"/test",json=body)
+    assert submission.status_code == 201, submission.text
+    run = submission.json()["id"]
+    assert signed.post(path+"/test",json=body).json()["id"] == run
+    child = worker.claim()
+    assert not child["tools"] and not child["program_scope"]
+    assert child["runtime_mode"] == "analysis"
+    worker.finish(child["id"],"SUCCEEDED",output="Completed sample")
+    assert signed.post(path+"/qualify",json={"run_id":run,"notes":"Reviewed sample"}).status_code == 200
+    assert signed.post(path+"/enable",json=review).status_code == 200
+    assert db.query("SELECT enabled FROM agents WHERE id=%s",(agent,),one=True)["enabled"]

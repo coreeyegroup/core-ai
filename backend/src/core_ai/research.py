@@ -112,8 +112,11 @@ def actor(conn, run):
                  (run['project_id'], user['id']))
     access.project(conn, user, run['project_id'], True)
     conn.execute('SELECT id FROM agents WHERE id=%s FOR SHARE', (run['agent_id'],))
-    if not access.agent(conn, user, run['agent_id'])['enabled']:
-        raise HTTPException(409, 'The agent is disabled.')
+    profile=access.agent_for_project(conn,user,run['agent_id'],run['project_id'])
+    if not profile['enabled'] or profile['deleted_at']:
+        raise HTTPException(409,'The agent is disabled.')
+    if user['role']!='ADMIN' and profile['owner_id']!=user['id'] and profile['version']!=run['agent_version']:
+        raise HTTPException(409,'The shared agent version changed. Review and resubmit.')
     return user
 
 
@@ -208,15 +211,10 @@ def structured(run, stopping, schema, instructions, payload, spec):
 
 
 def collect(conn, project_id, queries):
+    from . import retrieval
     result = {}
     for query in queries:
-        rows = conn.execute("""SELECT d.id,d.version,left(v.title,200) AS title,left(v.content,1000) AS excerpt
-            FROM documents d JOIN document_versions v ON v.document_id=d.id AND v.version=d.version
-            CROSS JOIN websearch_to_tsquery('simple', %s) q
-            WHERE d.project_id=%s AND v.project_id=d.project_id AND d.enabled
-              AND to_tsvector('simple',v.title||' '||v.content) @@ q
-            ORDER BY ts_rank(to_tsvector('simple',v.title||' '||v.content),q) DESC,d.id LIMIT 2""",
-                            (query, project_id)).fetchall()
+        rows = retrieval.search(project_id,query,limit=2,excerpt_chars=1000,conn=conn,websearch=True)
         for row in rows:
             key = str(row['id'])
             if key not in result:

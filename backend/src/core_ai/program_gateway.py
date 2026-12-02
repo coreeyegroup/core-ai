@@ -46,13 +46,23 @@ def request(payload,timeout=210):
     except HTTPException: raise
     except (OSError,ValueError,TypeError,OverflowError):
         raise HTTPException(503,"Independent program gateway unavailable or returned an invalid response.") from None
-    if not isinstance(data,dict) or data.get("ok") is not True:
+    if not isinstance(data,dict) or data.get("ok") is not True or "data" not in data:
         status={"busy":409,"rejected":422,"unavailable":503}.get(data.get("code") if isinstance(data,dict) else None,503)
         raise HTTPException(status,"Program execution rejected, busy or unavailable. Check inputs and lab reports.")
     return data["data"]
 
 def get_catalog():
     return request({"action":"catalog"},timeout=45)
+
+def health():
+    try:
+        data=request({"action":"health"},timeout=3)
+    except HTTPException:
+        return {"online":False,"launcher_ready":False,"release_revision":None}
+    if not isinstance(data,dict) or data.get("protocol")!=1:
+        return {"online":False,"launcher_ready":False,"release_revision":None}
+    return {"online":True,"launcher_ready":data.get("launcher_ready") is True,
+            "release_revision":data.get("release_revision")}
 
 @router.get("")
 def list_programs(user=Depends(auth.session)):

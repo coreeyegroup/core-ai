@@ -7,7 +7,7 @@ import Sources from './Sources';
 import {ArtifactLibrary,FilesPanel,useResource} from './Workspace';
 import {useSession} from './Session';
 
-export type ProjectLocation={id:string;creating:boolean};
+export type ProjectLocation={id:string;creating:boolean;section?:string};
 export const projectDirectory:ProjectLocation={id:'',creating:false};
 
 type Project={
@@ -60,7 +60,7 @@ export default function Projects({tick,refresh,location,changeLocation}:{tick:nu
 
  if(current&&!creating)return <section className="page project-page">
   <div className="project-content">
-   <ProjectHome key={current.id} project={current} tick={tick} refresh={refresh}
+   <ProjectHome key={current.id} project={current} tick={tick} refresh={refresh} section={location.section} changeSection={section=>changeLocation({id:current.id,creating:false,section})}
     onDeleted={()=>{returnFocus.current=true;setNotice('Project moved to Deleted projects.');setTrash(true);changeLocation(projectDirectory);refresh();}}
     back={()=>{returnFocus.current=true;setArchives(!!current.archived_at);changeLocation(projectDirectory);}}/>
   </div>
@@ -108,15 +108,17 @@ export default function Projects({tick,refresh,location,changeLocation}:{tick:nu
  </section>;
 }
 
-function ProjectHome({project,tick,refresh,back,onDeleted}:{project:Project;tick:number;refresh:()=>void;back:()=>void;onDeleted:()=>void}){
+function ProjectHome({project,tick,refresh,back,onDeleted,section,changeSection}:{project:Project;tick:number;refresh:()=>void;back:()=>void;onDeleted:()=>void;section?:string;changeSection:(section:string)=>void}){
  const [deleteOpen,setDeleteOpen]=useState(false);
- const [active,setActive]=useState<typeof sections[number]>('Chats');
+ const active=sections.find(item=>item.toLowerCase()===section)??'Chats';
+ const setActive=(name:typeof sections[number])=>changeSection(name==='Chats'?'':name.toLowerCase());
  const [fileMode,setFileMode]=useState<'Text sources'|'Files'>('Files');
  const heading=useRef<HTMLHeadingElement>(null);
  useEffect(()=>{heading.current?.focus();},[]);
  const user=useSession();
  const readOnly=user.role==='VIEWER'||(user.role!=='ADMIN'&&project.member_role==='VIEWER')||!!project.archived_at;
  const canChat=user.role!=='VIEWER'&&!project.archived_at;
+ const goto=(view:string,item='')=>window.dispatchEvent(new CustomEvent('core-ai-goto',{detail:{view,project:project.id,item}}));
  const manage=user.role==='ADMIN'||(user.role!=='VIEWER'&&project.owner_id===user.id);
  const start=()=>window.dispatchEvent(new CustomEvent('core-ai-project-chat',{detail:{
   projectId:project.id,model:project.default_model,mode:project.default_mode,
@@ -158,10 +160,10 @@ function ProjectHome({project,tick,refresh,back,onDeleted}:{project:Project;tick
    <section className="box">
     <header>Project tools</header>
     <div className="settings-content"><div className="actions">
-     {['Agents','Tasks','Integrations'].map(view=><button key={view} onClick={()=>window.dispatchEvent(new CustomEvent('core-ai-goto',{detail:{view}}))}>{view==='Integrations'?'Connections':view}</button>)}
+     {['Agents','Tasks','Workflows','Integrations'].map(view=><button key={view} onClick={()=>goto(view)}>{view==='Integrations'?'Connections':view}</button>)}
     </div></div>
    </section>
-   {user.role==='ADMIN'&&<ProjectConnections id={project.id} tick={tick}/>}
+   {user.role==='ADMIN'&&<ProjectConnections id={project.id} tick={tick} open={item=>goto('Integrations',item)}/>}
   </>}
   {deleteOpen&&manage&&<ConversationDialog action="delete" title={project.name} project dismiss={()=>setDeleteOpen(false)} confirm={async name=>{
    await api('projects/'+project.id,'DELETE',{name});onDeleted();
@@ -299,13 +301,13 @@ function ProjectMembers({project,tick,refresh,manage}:{project:Project;tick:numb
  </section>;
 }
 
-function ProjectConnections({id,tick}:{id:string;tick:number}){
+function ProjectConnections({id,tick,open}:{id:string;tick:number;open:(id:string)=>void}){
  const {data,error}=useResource('projects/'+id+'/connections',tick);
  return <section className="box">
   <header>Connections using this project</header>
   {error&&<div className="error" role="alert">{error}</div>}
   {(data??[]).map((item:{id:string;name:string;model:string|null;paused:boolean;revoked_at:string|null})=>
-   <div className="document-row" key={item.id}><span>{item.name} · {item.model??'Caller selects model'}</span><small>{item.revoked_at?'Revoked':item.paused?'Paused':'Enabled'}</small></div>)}
+   <div className="document-row" key={item.id}><button type="button" className="link" onClick={()=>open(item.id)}>{item.name} · {item.model??'Caller selects model'}</button><small>{item.revoked_at?'Revoked':item.paused?'Paused':'Enabled'}</small></div>)}
   {data?.length===0&&<div className="empty">No connections use this project.</div>}
  </section>;
 }

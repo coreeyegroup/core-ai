@@ -68,3 +68,27 @@ def test_master_delegation_intersects_selected_program_scope(signed,work):
         child=worker.claim()
         assert child["program_scope"]==["position-sizing"]
         assert child["runtime_mode"]=="tools"
+
+
+def test_master_plan_request_identity_and_edited_mission_review(signed, work):
+    import uuid
+    body={"project_id":work["project_id"],"planner_agent_id":work["agent_id"],"model":work["model"],
+          "objective":"Review position sizing","agent_ids":[work["agent_id"]],"program_ids":["position-sizing"],
+          "request_id":str(uuid.uuid4())}
+    with patch.object(program_gateway,"get_catalog",return_value=catalog()):
+        launch=signed.post("/api/v1/master-plans",json=body)
+        assert launch.status_code==201,launch.text
+        assert signed.post("/api/v1/master-plans",json=body).json()==launch.json()
+        assert signed.post("/api/v1/master-plans",json={**body,"objective":"Changed"}).status_code==409
+        ident=launch.json()["id"]
+        row=worker.claim()
+        worker.finish(row["id"],"SUCCEEDED",output=json.dumps(draft(work)))
+        detail=signed.get("/api/v1/master-plans/"+ident).json()
+        approved=signed.post("/api/v1/master-plans/"+ident+"/approve",json={"digest":detail["digest"]})
+        template=approved.json()["mission_id"]
+        endpoint="/api/v1/missions/"+template
+        update=signed.put(endpoint,json={**detail["plan"],"title":"Edited objective","expected_version":1})
+        assert update.status_code==200,update.text
+        result=signed.post(endpoint+"/start",json={"version":2})
+        assert result.status_code==409,result.text
+        assert signed.get("/api/v1/master-plans/"+ident).json()["state"]=="APPROVAL_INVALIDATED"

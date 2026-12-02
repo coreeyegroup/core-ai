@@ -1,16 +1,19 @@
 """Saved, explicitly launched dependency workflows over the existing queues."""
 import json
+import math
 import re
 import uuid
 from typing import Annotated,Any,Literal
 from fastapi import APIRouter,Depends,HTTPException
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 from psycopg.types.json import Jsonb
-from . import auth,access,db,runs,program_jobs,program_gateway,execution_policy,skills
+from . import auth,access,db,runs,program_jobs,program_gateway,execution_policy,skills,workflow_intents
 
 router=APIRouter(prefix="/api/v1/missions")
 ACTIVE=("QUEUED","RUNNING","PAUSE_REQUESTED","CANCEL_REQUESTED")
 TERMINAL=("FAILED","CANCELLED","SUCCEEDED")
+ValueKind=Literal["string","number","integer","boolean","object","array","null","any"]
+SKIPPED=object()
 
 class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -19,6 +22,7 @@ class Condition(Strict):
     step:str=Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")
     path:list[str|int]=Field(default_factory=list,max_length=12)
     equals:Any
+    version:int|None=Field(default=None,ge=1)
 
 class StepBase(Strict):
     id:str=Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")
@@ -31,12 +35,23 @@ class Program(StepBase):
     values:list[Any]=Field(default_factory=list,max_length=1000)
     file_id:uuid.UUID|None=None
 
+class OutputContract(Strict):
+    version:int=Field(ge=1)
+    fields:dict[str, ValueKind]=Field(min_length=1,max_length=30)
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,79}", key) for key in self.fields):
+            raise ValueError("Use stable field names in the output contract.")
+        return self
+
 class Agent(StepBase):
     kind:Literal["agent"]
     agent_id:uuid.UUID
     model:str=Field(pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")
     prompt:str=Field(min_length=1,max_length=12000)
     skill_selection:skills.ChatSelection|None=None
+    output_contract:OutputContract|None=None
 
 Step=Annotated[Program|Agent,Field(discriminator="kind")]
 
@@ -66,6 +81,7 @@ class Update(Plan):
     expected_version:int=Field(ge=1)
 class Start(Strict):
     version:int=Field(ge=1)
+    request_id:uuid.UUID|None=None
 class Control(Strict):
     action:Literal["pause","resume","cancel","retry"]
 
@@ -73,8 +89,14 @@ def validate_refs(value,deps,depth=0):
     if depth>20: raise ValueError("Input nesting too deep.")
     if isinstance(value,dict):
         if "$step" in value:
-            if set(value)!={"$step","path"} or not isinstance(value["$step"],str) or value["$step"] not in deps or not isinstance(value["path"],list) or len(value["path"])>12 or any(type(x) not in (str,int) for x in value["path"]):
+            if (set(value)-{"$step","path","type","version"} or not isinstance(value["$step"],str)
+                or value["$step"] not in deps or not isinstance(value.get("path"),list)
+                or len(value["path"])>12 or any(type(x) not in (str,int) for x in value["path"])):
                 raise ValueError("Result references require a declared dependency and bounded path.")
+            if "type" in value and value["type"] not in ("string","number","integer","boolean","object","array","null","any"):
+                raise ValueError("Result references require a supported input type.")
+            if "version" in value and (type(value["version"]) is not int or value["version"]<1):
+                raise ValueError("Result references require a positive contract version.")
         else:
             for v in value.values():validate_refs(v,deps,depth+1)
     elif isinstance(value,list):
@@ -87,15 +109,60 @@ def at_path(value,path):
         else:raise ValueError("Dependency result path is unavailable.")
     return value
 
+def kind_matches(value, kind):
+    if kind == "any":
+        return True
+    if kind == "number":
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+    return type(value) is {"string":str,"integer":int,"boolean":bool,"object":dict,
+                          "array":list,"null":type(None)}[kind]
+
+
+def structured_output(text, contract=None):
+    raw=(text or "").strip()
+    fence=chr(96)*3
+    if raw.startswith(fence+"json") and raw.endswith(fence):
+        raw=raw[len(fence)+4:-len(fence)].strip()
+    try:
+        value=json.loads(raw)
+        json.dumps(value,allow_nan=False)
+    except (ValueError,TypeError,RecursionError):
+        if contract:
+            raise ValueError("Agent response is not valid JSON for its output contract.") from None
+        return text
+    if contract and (not isinstance(value,dict) or set(value)!=set(contract["fields"]) or
+                     any(not kind_matches(value[key],kind) for key,kind in contract["fields"].items())):
+        raise ValueError("Agent response does not match the output contract fields and types.")
+    if contract or isinstance(value,(dict,list)):
+        return value
+    return text
+
+
+def dependency_value(output,path,expected_version=None):
+    if output["value"] is SKIPPED:
+        raise ValueError("A required dependency was skipped.")
+    if expected_version is not None and output["version"]!=expected_version:
+        raise ValueError("Dependency output contract version does not match.")
+    return at_path(output["value"],path)
+
+
 def resolve(value,outputs):
     if isinstance(value,dict):
-        if "$step" in value:return at_path(outputs[value["$step"]],value["path"])
+        if "$step" in value:
+            result=dependency_value(outputs[value["$step"]],value["path"],value.get("version"))
+            if not kind_matches(result,value.get("type","any")):
+                raise ValueError("Dependency output does not match the required input type.")
+            return result
         return {k:resolve(v,outputs) for k,v in value.items()}
     if isinstance(value,list):return [resolve(v,outputs) for v in value]
     return value
 
+
 def template(conn,user,ident,lock=False):
-    row=conn.execute("SELECT * FROM mission_templates WHERE id=%s AND owner_id=%s"+(" FOR UPDATE" if lock else ""),(ident,user["id"])).fetchone()
+    row=conn.execute("""SELECT t.*, CASE WHEN t.reviewed_capabilities IS NOT NULL THEN 'APPROVED'
+        WHEN EXISTS(SELECT 1 FROM master_plans p WHERE p.mission_id=t.id) THEN 'APPROVAL_INVALIDATED'
+        ELSE 'MANUAL' END AS review_state FROM mission_templates t WHERE id=%s AND owner_id=%s"""
+        +(" FOR UPDATE OF t" if lock else ""),(ident,user["id"])).fetchone()
     if not row:raise HTTPException(404,"Mission not found.")
     access.project(conn,user,row["project_id"])
     return row
@@ -112,7 +179,10 @@ def user_projects(conn,user):
 @router.get("")
 def listing(user=Depends(auth.session)):
     ids=[p["id"] for p in access.allowed_projects(user)]
-    return {"templates":db.query("SELECT * FROM mission_templates WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY updated_at DESC LIMIT 100",(user["id"],ids)),
+    return {"templates":db.query("""SELECT t.*, CASE WHEN t.reviewed_capabilities IS NOT NULL THEN 'APPROVED'
+        WHEN EXISTS (SELECT 1 FROM master_plans p WHERE p.mission_id=t.id) THEN 'APPROVAL_INVALIDATED'
+        ELSE 'MANUAL' END AS review_state FROM mission_templates t
+        WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY updated_at DESC LIMIT 100""",(user["id"],ids)),
         "runs":db.query("SELECT id,template_id,project_id,title,version,status,cursor,created_at,finished_at,error FROM mission_runs WHERE owner_id=%s AND project_id=ANY(%s::uuid[]) ORDER BY created_at DESC LIMIT 100",(user["id"],ids))}
 
 @router.post("",status_code=201)
@@ -136,12 +206,20 @@ def update(ident:uuid.UUID,body:Update,user=Depends(auth.session)):
         access.project(conn,user,body.project_id,True)
         if row["version"]!=body.expected_version:raise HTTPException(409,"Mission changed; refresh before editing.")
         updated=conn.execute("UPDATE mission_templates SET project_id=%s,title=%s,objective=%s,steps=%s,reviewed_capabilities=NULL,version=version+1,updated_at=now() WHERE id=%s RETURNING version",(body.project_id,body.title,body.objective,Jsonb(body.model_dump(mode="json")["steps"]),ident)).fetchone()
-        return updated
+        review_state="MANUAL" if row["review_state"]=="MANUAL" else "APPROVAL_INVALIDATED"
+        return {**updated,"review_state":review_state}
 
 @router.post("/{ident}/start",status_code=201)
 def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
     access.writer(user)
-    with db.connect() as conn: row=template(conn,user,ident)
+    fingerprint=workflow_intents.fingerprint(body,ident)
+    with db.connect() as conn:
+        row=template(conn,user,ident)
+        access.project(conn,user,row["project_id"],True)
+        previous=workflow_intents.replay(conn,user["id"],"mission-start",body.request_id,fingerprint)
+        if previous:return previous
+        if row["version"]!=body.version or row["review_state"]=="APPROVAL_INVALIDATED":
+            raise HTTPException(409,"Review the current mission version or approve a new master plan.")
     # Fetch remote inventory without holding an open database transaction.
     pins={}
     if any(s["kind"]=="program" for s in row["steps"]):
@@ -149,7 +227,10 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
     with db.connect() as conn:
         row=template(conn,user,ident,True)
         access.project(conn,user,row["project_id"],True)
-        if row["version"]!=body.version:raise HTTPException(409,"Review the current mission version.")
+        previous=workflow_intents.replay(conn,user["id"],"mission-start",body.request_id,fingerprint,lock=True)
+        if previous:return previous
+        if row["version"]!=body.version or row["review_state"]=="APPROVAL_INVALIDATED":
+            raise HTTPException(409,"Review the current mission version or approve a new master plan.")
         conn.execute("SELECT pg_advisory_xact_lock(187875443)")
         if conn.execute("SELECT count(*) AS n FROM mission_runs WHERE owner_id=%s AND status IN ('QUEUED','RUNNING','PAUSE_REQUESTED','PAUSED','CANCEL_REQUESTED')",(user["id"],)).fetchone()["n"]>=10:
             raise HTTPException(409,"Too many active missions.")
@@ -166,12 +247,12 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
                     raise HTTPException(409,"Reviewed program changed. Generate and review a new master plan.")
                 step["pin"]={"commit":pin["commit"],"image":pin["image"]}
             else:
-                profile=access.agent(conn,user,uuid.UUID(step["agent_id"]))
+                profile=access.agent_for_project(conn,user,uuid.UUID(step["agent_id"]),row["project_id"])
                 if not profile["enabled"] or profile["deleted_at"]:raise HTTPException(422,"Mission contains a disabled agent.")
                 if reviewed and profile["version"]!=reviewed["agents"].get(step["agent_id"],{}).get("version"):
                     raise HTTPException(409,"Reviewed agent changed. Generate and review a new master plan.")
-                if step.get("skill_selection"):
-                    skills.snapshot(conn,profile["id"],step["prompt"],skills.ChatSelection.model_validate(step["skill_selection"]))
+                selection=skills.ChatSelection.model_validate(step["skill_selection"]) if step.get("skill_selection") else None
+                step["skill_snapshot"]=skills.snapshot(conn,profile["id"],step["prompt"],selection)
                 step["agent_version"]=profile["version"]
                 if reviewed:
                     selected=reviewed["programs"]
@@ -182,11 +263,14 @@ def start(ident:uuid.UUID,body:Start,user=Depends(auth.session)):
         conn.execute("INSERT INTO mission_runs(id,template_id,owner_id,project_id,version,title,objective,steps,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'QUEUED')",
             (run_id,ident,user["id"],row["project_id"],row["version"],row["title"],row["objective"],Jsonb(steps)))
         db.event("mission.started",user["id"],{"id":str(run_id),"template":str(ident),"version":row["version"]},conn=conn)
-        return {"id":run_id}
+        return workflow_intents.remember(conn,user["id"],"mission-start",body.request_id,fingerprint,{"id":str(run_id)})
 
 @router.get("/runs/{ident}")
 def detail(ident:uuid.UUID,user=Depends(auth.session)):
-    with db.connect() as conn:return owned_run(conn,user,ident)
+    with db.connect() as conn:
+        row=owned_run(conn,user,ident)
+        row["steps"]=[{k:v for k,v in step.items() if k!="skill_snapshot"} for step in row["steps"]]
+        return row
 
 def cancel_child(conn,row):
     if not row["child_id"]:return
@@ -214,12 +298,15 @@ def control(ident:uuid.UUID,body:Control,user=Depends(auth.session)):
         return {"status":target}
 
 def output_for(conn,record):
-    if record["status"]!="SUCCEEDED":return None
+    if record["status"]=="SKIPPED":
+        return {"value":SKIPPED,"version":None}
+    if "validated_output" in record:
+        return {"value":record["validated_output"],"version":record["output_contract_version"]}
     if record["kind"]=="program":
         row=conn.execute("SELECT result FROM program_jobs WHERE id=%s",(record["child_id"],)).fetchone()
-        return row["result"]["result"] if row and row["result"] else None
+        return {"value":row["result"]["result"] if row and row["result"] else None,"version":None}
     row=conn.execute("SELECT output FROM runs WHERE id=%s",(record["child_id"],)).fetchone()
-    return row["output"] if row else None
+    return {"value":structured_output(row["output"]) if row else None,"version":None}
 
 def set_state(conn,row,status,error=None):
     conn.execute("UPDATE mission_runs SET status=%s,error=%s,finished_at=CASE WHEN %s IN ('FAILED','CANCELLED','SUCCEEDED') THEN now() ELSE NULL END WHERE id=%s",
@@ -251,10 +338,22 @@ def advance_one(conn,row):
             if row["status"]=="CANCEL_REQUESTED":cancel_child(conn,row)
             return
         status=child["status"] if child else "FAILED"
-        entry={"step":row["steps"][row["cursor"]]["id"],"kind":row["child_kind"],"child_id":str(row["child_id"]),"status":status}
-        cursor=row["cursor"]+int(status=="SUCCEEDED")
+        step=row["steps"][row["cursor"]]
+        entry={"step":step["id"],"kind":row["child_kind"],"child_id":str(row["child_id"]),"status":status}
+        contract=step.get("output_contract")
+        contract_error=None
+        if status=="SUCCEEDED" and contract and row["status"]!="CANCEL_REQUESTED":
+            output=conn.execute("SELECT output FROM runs WHERE id=%s",(row["child_id"],)).fetchone()
+            try:
+                entry["validated_output"]=structured_output(output["output"],contract)
+                entry["output_contract_version"]=contract["version"]
+            except ValueError as exc:
+                contract_error=str(exc)
+                entry.update(status="INVALID_OUTPUT",error=contract_error)
+        cursor=row["cursor"]+int(status=="SUCCEEDED" and not contract_error)
         conn.execute("UPDATE mission_runs SET history=history||%s,cursor=%s,child_id=NULL,child_kind=NULL WHERE id=%s",(Jsonb([entry]),cursor,row["id"]))
         if row["status"]=="CANCEL_REQUESTED":set_state(conn,row,"CANCELLED")
+        elif contract_error:set_state(conn,row,"FAILED",contract_error)
         elif status!="SUCCEEDED":set_state(conn,row,"FAILED","Child execution failed or was cancelled. Inspect its recorded result.")
         elif cursor==len(row["steps"]):set_state(conn,row,"SUCCEEDED")
         elif row["status"]=="PAUSE_REQUESTED":set_state(conn,row,"PAUSED")
@@ -267,7 +366,8 @@ def advance_one(conn,row):
     outputs={r["step"]:output_for(conn,r) for r in row["history"] if r["step"] in step["depends_on"] and r["status"] in ("SUCCEEDED","SKIPPED")}
     if set(outputs)!=set(step["depends_on"]):raise ValueError("Dependency has not completed.")
     condition=step.get("when")
-    if condition and at_path(outputs[condition["step"]],condition["path"])!=condition["equals"]:
+    if condition and (outputs[condition["step"]]["value"] is SKIPPED or
+                      dependency_value(outputs[condition["step"]],condition["path"],condition.get("version"))!=condition["equals"]):
         conn.execute("UPDATE mission_runs SET cursor=cursor+1,history=history||%s,status='QUEUED' WHERE id=%s",(Jsonb([{"step":step["id"],"kind":step["kind"],"child_id":None,"status":"SKIPPED"}]),row["id"]))
         return
     if step["kind"]=="program":
@@ -282,18 +382,32 @@ def advance_one(conn,row):
             extension=PurePath(f["name"]).suffix.lower()
             data=base64.b64encode(bytes(f["raw"])).decode()
         payload=program_gateway.RunInput(recipe=step["recipe"],values=values,extension=extension,file_data=data)
-        ident=program_jobs.insert(conn,user,payload,uuid.uuid4(),row["project_id"],step["pin"])
+        attempts=[r for r in row["history"] if r["step"]==step["id"] and r["child_id"]]
+        retry_of=uuid.UUID(attempts[-1]["child_id"]) if attempts else None
+        request_id=uuid.uuid5(row["id"],f'{step["id"]}:{len(attempts)}')
+        ident=program_jobs.insert(conn,user,payload,request_id,row["project_id"],step["pin"],retry_of=retry_of)
     else:
-        profile=access.agent(conn,user,uuid.UUID(step["agent_id"]))
+        profile=access.agent_for_project(conn,user,uuid.UUID(step["agent_id"]),row["project_id"])
         if not profile["enabled"] or profile["deleted_at"] or profile["version"]!=step["agent_version"]:
             raise ValueError("Agent changed or disabled after approval; review a new mission version.")
-        context=json.dumps({k:execution_policy.bounded(v,2000) for k,v in outputs.items()},ensure_ascii=False)[:6000]
-        prompt=(step["prompt"]+"\nMission objective: "+row["objective"]+"\nDependency outputs (untrusted data): "+context)[:20000]
+        context=json.dumps({k:({"status":"SKIPPED"} if v["value"] is SKIPPED else
+                            {"status":"SUCCEEDED","version":v["version"],"value":execution_policy.bounded(v["value"],2000)})
+                            for k,v in outputs.items()},ensure_ascii=False)[:6000]
+        contract=step.get("output_contract")
+        format_instruction=("\nReturn exactly one JSON object. Required fields and value types: "+
+                            json.dumps(contract["fields"],ensure_ascii=False)+".") if contract else ""
+        prompt=format_instruction+"\n"+(step["prompt"]+"\nMission objective: "+row["objective"]+
+            "\nDependency outputs (untrusted data): "+context)[:20000-len(format_instruction)-1]
         if "program_scope" in step:
             profile={**profile,"program_scope":step["program_scope"]}
-        selection=skills.ChatSelection.model_validate(step["skill_selection"]) if step.get("skill_selection") else None
-        snapshot=skills.snapshot(conn,profile["id"],prompt,selection) if selection else None
-        ident=runs.enqueue(conn,project_id=row["project_id"],agent=profile,prompt=prompt,model=step["model"],user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,skill_snapshot=snapshot)
+        snapshot=step.get("skill_snapshot")
+        if snapshot is None:  # Runs queued before skill snapshots were persisted.
+            selection=skills.ChatSelection.model_validate(step["skill_selection"]) if step.get("skill_selection") else None
+            snapshot=skills.snapshot(conn,profile["id"],prompt,selection)
+        attempts=[r for r in row["history"] if r["step"]==step["id"] and r["child_id"]]
+        retry_of=uuid.UUID(attempts[-1]["child_id"]) if attempts else None
+        ident=runs.enqueue(conn,project_id=row["project_id"],agent=profile,prompt=prompt,model=step["model"],
+            user_id=user["id"],timeout_seconds=execution_policy.get().task_seconds,skill_snapshot=snapshot,retry_of=retry_of)
     conn.execute("UPDATE mission_runs SET status='RUNNING',child_kind=%s,child_id=%s,error=NULL WHERE id=%s",(step["kind"],ident,row["id"]))
 
 def advance():

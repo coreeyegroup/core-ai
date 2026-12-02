@@ -26,6 +26,7 @@ type PolicyLimit=typeof policyFields[number][0];
 type ModelPolicy={enabled?:boolean}&Partial<Record<PolicyLimit,number>>;
 type Usage={model:string;requests:number;recent_requests:number;pending:number;succeeded:number;failed:number;cancelled:number;measured_input_tokens:number;measured_output_tokens:number};
 type Connection={
+ identity_mode?:'personal'|'service';owner_id?:string;owner?:string;
  id:string;name:string;client_type:keyof typeof clients;webhook_destination:string|null;project_id:string|null;project:string|null;
  agent_id:string|null;agent:string|null;model:string|null;allowed_models:string[];allow_model_choice:boolean;
  model_access:'selected'|'all';model_policies:Record<string,ModelPolicy>;can_cancel:boolean;
@@ -42,17 +43,17 @@ function ConnectionStatus({connection}:{connection:Connection}){
  return <span className="connection-status" data-status={status}><i aria-hidden="true"/>{status}</span>;
 }
 
-export default function Connections({tick,visible=true}:{tick:number;visible?:boolean}){
+export default function Connections({tick,visible=true,projectId='',itemId='',onSelect}:{tick:number;visible?:boolean;projectId?:string;itemId?:string;onSelect?:(id:string)=>void}){
  const {role}=useSession();
  return <section className="page settings-page connections-page">
-  {role==='ADMIN'?<Manager tick={tick} visible={visible}/>:<>
+  {role==='ADMIN'?<Manager tick={tick} visible={visible} projectId={projectId} itemId={itemId} onSelect={onSelect}/>:<>
    <header className="page-head"><div><h1>Connections</h1><p>API access for apps, services, and automation.</p></div></header>
    <div className="notice">An administrator can manage API access.</div>
   </>}
  </section>;
 }
 
-function Manager({tick,visible}:{tick:number;visible:boolean}){
+function Manager({tick,visible,projectId,itemId,onSelect}:{tick:number;visible:boolean;projectId:string;itemId:string;onSelect?:(id:string)=>void}){
  const [revision,setRevision]=useState(0),[editing,setEditing]=useState<Connection|null|undefined>();
  const [key,setKey]=useState<{id:string;token:string}|null>(null),[copied,setCopied]=useState(false);
  const [keyAction,setKeyAction]=useState<{type:'reveal'|'rotate';connection:Connection}|null>(null);
@@ -62,8 +63,12 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
  const {data:storage}=useResource('connections/key-storage',tick);
  const storageAvailable=storage?.available===true;
  const [showRevoked,setShowRevoked]=useState(false);
- const rows:Connection[]=(data??[]).filter((row:Connection)=>showRevoked||!row.revoked_at);
+ const rows:Connection[]=(data??[]).filter((row:Connection)=>(showRevoked||!row.revoked_at)&&(!projectId||row.project_id===projectId));
  const selected=rows.find(row=>row.id===selection);
+ const users=useResource(selected?'access/users':'',tick);
+ const [owner,setOwner]=useState('');
+ useEffect(()=>{if(itemId){setSelection(itemId);setSection('Keys');}},[itemId,projectId]);
+ useEffect(()=>setOwner(selected?.owner_id??''),[selected?.owner_id]);
  const reload=()=>setRevision(value=>value+1);
  const keyPanel=useRef<HTMLHeadingElement>(null);
  const active=useRef(visible);
@@ -96,6 +101,7 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
     const id=path.split('/')[1];
     setKey(current=>current?.id===id?null:current);
     setSelection(current=>current===id?null:current);
+    if(itemId===id)onSelect?.('');
    }
    if(showKey&&active.current){setCopied(false);setKey(result);}
    if(method==='POST'&&path==='connections')setSelection(result.id);
@@ -114,7 +120,7 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
   <button className="link connection-back" disabled={busy} onClick={()=>{setEditing(undefined);setError('');}}><ArrowLeft size={16}/>API keys</button>
   <header className="page-head"><div><h1>{editing?'Edit connection':'New connection'}</h1><p>{editing?editing.name:'Set model access for an app, service, or automation.'}</p></div></header>
   {error&&<div className="error" role="alert">{error}</div>}
-  <ConnectionForm storageAvailable={storageAvailable} key={editing?.id??'new'} existing={editing} tick={tick} busy={busy}
+  <ConnectionForm storageAvailable={storageAvailable} key={editing?.id??'new'} existing={editing} tick={tick} busy={busy} initialProject={projectId}
    cancel={()=>{setEditing(undefined);setError('');}} save={body=>editing?change('connections/'+editing.id,'PUT',body):change('connections','POST',body,true)}/>
  </>;
 
@@ -145,7 +151,7 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
    {rows.length>0?<div className="table-scroll"><table>
     <thead><tr><th scope="col">Connection</th><th scope="col">Default model</th><th scope="col">Status</th><th scope="col">Last used</th><th scope="col">Actions</th></tr></thead>
     <tbody>{rows.map(row=><tr key={row.id} aria-selected={row.id===selection}>
-     <td><button className="link connection-name" aria-current={row.id===selection?'true':undefined} onClick={()=>{setSelection(row.id);setEditing(undefined);}}>{row.name}</button><small>{clients[row.client_type]} · {row.model_access==='all'?'All supported models':row.allowed_models.length+' selected'}</small></td>
+     <td><button className="link connection-name" aria-current={row.id===selection?'true':undefined} onClick={()=>{setSelection(row.id);onSelect?.(row.id);setEditing(undefined);}}>{row.name}</button><small>{clients[row.client_type]} · {row.model_access==='all'?'All supported models':row.allowed_models.length+' selected'}</small></td>
      <td>{row.model??'Caller selects'}</td>
      <td><ConnectionStatus connection={row}/></td>
      <td>{dateTime(row.last_used_at)}</td>
@@ -181,8 +187,19 @@ function Manager({tick,visible}:{tick:number;visible:boolean}){
     {selected.overlap_until&&<div><dt>Previous key accepted until</dt><dd>{dateTime(selected.overlap_until)}</dd></div>}
     <div><dt>Last used</dt><dd>{dateTime(selected.last_used_at)}</dd></div>
    </dl>
-   <ConnectionProgramScope key={selected.id} id={selected.id} revoked={!!selected.revoked_at}/>
-   <ConnectionActivity key={selected.id} connection={selected} tick={tick+revision}/>
+   {!selected.revoked_at&&<details className="box"><summary>Execution identity and ownership</summary>
+    <p>{selected.identity_mode==='service'?'Dedicated service identity':"Owner's account"}{selected.owner?' · '+selected.owner:''}</p>
+    {users.error&&<p role="alert">{users.error}</p>}
+    {Array.isArray(users.data)&&users.data.length>0&&<div className="actions">
+     <label>Connection owner<select value={owner} onChange={e=>setOwner(e.target.value)}><option value="">Select an active administrator</option>
+      {users.data.filter(user=>user.enabled&&user.role==='ADMIN').map(user=><option key={user.id} value={user.id}>{user.username}</option>)}
+     </select></label>
+     <button disabled={busy||!owner||owner===selected.owner_id} onClick={()=>void change('connections/'+selected.id+'/ownership','PUT',{owner_id:owner})}>Transfer ownership</button>
+     {selected.identity_mode!=='service'&&<button disabled={busy||!owner} onClick={()=>void change('connections/'+selected.id+'/ownership','PUT',{owner_id:owner,convert_to_service:true})}>Use dedicated service identity</button>}
+    </div>}
+   </details>}
+   <ConnectionProgramScope key={'scope:'+selected.id} id={selected.id} revoked={!!selected.revoked_at}/>
+   <ConnectionActivity key={'activity:'+selected.id} connection={selected} tick={tick+revision}/>
   </section>}
   </>}
  </>;
@@ -280,7 +297,7 @@ function ApiGuide(){
  </section>;
 }
 
-function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable}:{storageAvailable:boolean;existing:Connection|null;tick:number;busy:boolean;save:(body:unknown)=>void;cancel:()=>void}){
+function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable,initialProject}:{storageAvailable:boolean;initialProject:string;existing:Connection|null;tick:number;busy:boolean;save:(body:unknown)=>void;cancel:()=>void}){
  const {data:projects,error:projectsError}=useResource('projects',tick);
  const {data:agents,error:agentsError}=useResource('agents',tick);
  const {data:destinations,error:destinationsError}=useResource('connections/webhook-destinations',tick);
@@ -291,7 +308,7 @@ function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable}:{stora
  const [allowed,setAllowed]=useState<string[]>(existing?.allowed_models??[]);
  const [model,setModel]=useState(existing?.model??''),[query,setQuery]=useState(''),[selectedOnly,setSelectedOnly]=useState(false);
  const [routing,setRouting]=useState(existing&&!existing.allow_model_choice?'default':'caller');
- const [projectId,setProjectId]=useState(existing?.project_id??''),[agentId,setAgentId]=useState(existing?.agent_id??'');
+ const [projectId,setProjectId]=useState(existing?.project_id??initialProject),[agentId,setAgentId]=useState(existing?.agent_id??'');
  const available:Model[]=(catalog?.models??[]).filter((entry:Model)=>isTextModel(entry)||isEmbeddingModel(entry));
  const models=[...new Set([...available.map(item=>item.name),...allowed,...Object.keys(policies),...(existing?.model?[existing.model]:[])])];
  const all=modelAccess==='all';
@@ -322,14 +339,16 @@ function ConnectionForm({existing,tick,busy,save,cancel,storageAvailable}:{stora
    expires_at:value('expires_at')?new Date(value('expires_at')).toISOString():null,
    can_discover:fields.has('can_discover'),can_submit:fields.has('can_submit'),can_read:fields.has('can_read'),can_embed:fields.has('can_embed'),can_cancel:fields.has('can_cancel'),
    requests_per_minute:Number(value('requests_per_minute')),max_pending:Number(value('max_pending')),
-   timeout_seconds:Number(value('timeout_seconds')),max_output_tokens:Number(value('max_output_tokens')),context_tokens:Number(value('context_tokens')),webhook_destination:destination||null,...(!existing?{save_for_reveal:fields.has('save_for_reveal')}: {})});
+   timeout_seconds:Number(value('timeout_seconds')),max_output_tokens:Number(value('max_output_tokens')),context_tokens:Number(value('context_tokens')),webhook_destination:destination||null,...(!existing?{save_for_reveal:fields.has('save_for_reveal'),identity_mode:value('identity_mode')}: {})});
  }
 
  return <form className="connection-editor" onSubmit={submit}>
    <section className="box">
    <header>Connection details</header>
    <div className="form fields">
-    <label>Name<input name="name" required maxLength={120} defaultValue={existing?.name} autoFocus/></label>
+    <label>Name<input name="name"  required maxLength={120} defaultValue={existing?.name} autoFocus/></label>
+    {!existing&&<label>Execution identity<select name="identity_mode" defaultValue="service"><option value="service">Dedicated service identity</option><option value="personal">Owner's account</option></select></label>}
+    {existing&&<p>Execution identity {existing.identity_mode||'personal'}{existing.owner?' · Owner '+existing.owner:''}</p>}
     <label>Client<select name="client_type" defaultValue={existing?.client_type??'custom'}>{Object.entries(clients).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
    </div>
    </section>

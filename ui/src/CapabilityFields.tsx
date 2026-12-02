@@ -20,7 +20,7 @@ export function ParameterEditor({program,value,onChange,disabled=false}:{program
  let parsed:unknown[]|null=null;
  try{const x=JSON.parse(value);if(Array.isArray(x))parsed=x;}catch{}
  const fields=names(program);
- const simple=parsed!==null&&parsed.length===program.example.length&&program.example.every(v=>['number','string','boolean'].includes(typeof v));
+ const simple=parsed!==null&&parsed.length===program.example.length&&program.example.every((v,i)=>['number','string','boolean'].includes(typeof v)&&!(parsed?.[i]&&typeof parsed[i]==='object'));
  function edit(i:number,raw:unknown){if(!parsed)return;const next=[...parsed];next[i]=raw;onChange(JSON.stringify(next,null,2));}
  return <div className="form">
   {!advanced&&simple?<div className="fields">{fields.map((field,i)=>{

@@ -137,16 +137,14 @@ def claim():
 
 def authorize(row):
     with db.connect() as conn:
-        user=conn.execute("SELECT id,role FROM users WHERE id=%s AND enabled",(row["owner_id"],)).fetchone()
-        if not user: raise ValueError("Account disabled.")
-        access.writer(user)
-        if row["project_id"]: access.project(conn,user,row["project_id"],True)
         if row["connection_id"]:
-            c=conn.execute("""SELECT id,program_scope,can_submit,project_id FROM automation_connections
-                WHERE id=%s AND created_by=%s AND revoked_at IS NULL AND NOT paused
-                AND (expires_at IS NULL OR expires_at>now())""",(row["connection_id"],user["id"])).fetchone()
-            if not c or user["role"]!="ADMIN" or not c["can_submit"] or row["recipe"] not in c["program_scope"] or c["project_id"]!=row["project_id"]:
-                raise ValueError("Connection program permission revoked.")
+            from .connections import authorize_program_execution
+            user=authorize_program_execution(conn,row)
+        else:
+            user=conn.execute("SELECT id,role FROM users WHERE id=%s AND enabled AND NOT is_service",(row["owner_id"],)).fetchone()
+            if not user: raise ValueError("Account disabled.")
+            access.writer(user)
+            if row["project_id"]: access.project(conn,user,row["project_id"],True)
         parent=None
         if row["parent_run"]:
             parent=conn.execute("SELECT * FROM runs WHERE id=%s",(row["parent_run"],)).fetchone()

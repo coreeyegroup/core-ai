@@ -10,18 +10,18 @@ type Preview = {available:AvailableSkill[];automatic:AvailableSkill[];error:stri
 const sameSkill = (a:SkillChoice,b:SkillChoice) =>
  a.collection_id===b.collection_id && a.commit===b.commit && a.path===b.path;
 
-export function ChatSkills({agent,prompt,value,change,disabled}: {
- agent?:string|null;prompt:string;value:SkillSelection;change:(value:SkillSelection)=>void;disabled:boolean;
+export function ChatSkills({agent,projectId,prompt,value,change,disabled}: {
+ agent?:string|null;projectId?:string|null;prompt:string;value:SkillSelection;change:(value:SkillSelection)=>void;disabled:boolean;
 }) {
  const label = value.mode==='manual' ? 'Selected ('+value.selected.length+')' : value.mode==='auto' ? 'Automatic' : 'Off';
  return <ChatPopover label={'Skills · '+label} kind="dialog" className="chat-skills-popover" buttonClass="chat-skills-trigger" disabled={disabled}
   trigger={<span>Skills · {label}</span>} align="start">
-  {()=> <SkillPicker key={agent??'default'} agent={agent} prompt={prompt} value={value} change={change}/>}
+  {()=> <SkillPicker key={agent??'default'} agent={agent} projectId={projectId} prompt={prompt} value={value} change={change}/>}
  </ChatPopover>;
 }
 
-function SkillPicker({agent,prompt,value,change}: {
- agent?:string|null;prompt:string;value:SkillSelection;change:(value:SkillSelection)=>void;
+function SkillPicker({agent,projectId,prompt,value,change}: {
+ agent?:string|null;projectId?:string|null;prompt:string;value:SkillSelection;change:(value:SkillSelection)=>void;
 }) {
  const [preview,setPreview] = useState<Preview|null>(null);
  const [error,setError] = useState('');
@@ -32,12 +32,12 @@ function SkillPicker({agent,prompt,value,change}: {
   setPreview(null);setError('');
   if(value.mode==='off')return;
   const timer = window.setTimeout(()=>{
-   void api('skills/chat/preview','POST',{agent_id:agent||null,prompt: value.mode==='auto'?prompt:''})
+   void api('skills/chat/preview','POST',{agent_id:agent||null,...(projectId?{project_id:projectId}:{}),prompt: value.mode==='auto'?prompt:''})
     .then(result=>{if(active)setPreview(result);})
     .catch(err=>{if(active)setError(err.message);});
   },200);
   return()=>{active=false;window.clearTimeout(timer);};
- },[agent,prompt,value.mode,revision]);
+ },[agent,projectId,prompt,value.mode,revision]);
  const groups = new Map<string,Map<string,AvailableSkill>>();
  for(const skill of preview?.available??[]){
   if(!matchesSkill(skill,filter)&&!skill.path.toLowerCase().includes(filter.trim().toLowerCase()))continue;

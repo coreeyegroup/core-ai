@@ -36,3 +36,12 @@ test('shareable page selection retains saved panes and rejects unknown views',()
  assert.equal(readView('?view=invalid'),null);
  assert.equal(readView(''),null);
 });
+
+test('project resources round-trip and reject malformed route coordinates',()=>{
+ const {readLocation,locationSearch}=box.exports;
+ const item={project:'first-research-project',item:'run-42',section:'research'};
+ const search=locationSearch('Workflows',item);
+ assert.equal(search,'?view=Workflows&project=first-research-project&item=run-42&section=research');
+ assert.equal(JSON.stringify(readLocation(search)),JSON.stringify({view:'Workflows',...item}));
+ assert.equal(JSON.stringify(readLocation('?view=Tasks&project=../../escape&item=bad%2Froute')),JSON.stringify({view:'Tasks',project:'',item:'',section:''}));
+});
